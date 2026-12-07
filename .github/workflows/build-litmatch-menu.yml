@@ -15,11 +15,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Build iOS dylib
-        run: sh voice-menu/build.sh menu
+        run: sh voice-menu/build.sh voice
       - name: Verify ARM64
-        run: xcrun lipo -verify_arch arm64 voice-menu/LitmatchMenu.dylib
+        run: xcrun lipo -verify_arch arm64 voice-menu/VoiceMenu.dylib
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: LitmatchMenu-ios-arm64
-          path: voice-menu/LitmatchMenu.dylib
+          name: LitmatchVoiceMenu-ios-arm64
+          path: voice-menu/VoiceMenu.dylib
           if-no-files-found: error
