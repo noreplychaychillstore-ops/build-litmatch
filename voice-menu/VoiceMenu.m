@@ -89,7 +89,7 @@ static void InstallAgoraHook(void) {
     @synchronized (NSObject.class) {
         engine = activeEngine;
     }
-    NSArray<NSString *> *labels = @[@"Gốc", @"Nam (thử)", @"Nữ (thử)"];
+    NSArray<NSString *> *labels = @[@"Gốc", @"Nam", @"Nữ"];
     NSString *detail = engine ? [@"Preset Agora đang chọn: " stringByAppendingString:labels[selected]]
                               : @"Chưa bắt được engine Agora. Mở lại ứng dụng và vào cuộc gọi Agora.";
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Đổi giọng"
