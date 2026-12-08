@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #import <string.h>
 #import "VoiceRoutes.h"
 
@@ -9,6 +10,7 @@
 @property(nonatomic, weak) UILabel *status;
 @property(nonatomic, weak) UIStackView *checkPanel;
 @property(nonatomic, weak) UIStackView *adPanel;
+@property(nonatomic, weak) UILabel *adStatus;
 @property(nonatomic, strong) NSTimer *bannerTimer;
 @property(nonatomic, strong) NSHashTable<UIView *> *hiddenBanners;
 @property(nonatomic, weak) UIButton *recordButton;
@@ -32,29 +34,35 @@ static UIColor *Accent(void) {
 }
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
+static _Atomic(unsigned) launchBlocks, returnBlocks;
+static BOOL launchGateInstalled, returnGateInstalled;
 
-static BOOL InstallSplashGate(void) {
-    static BOOL installed;
-    if (installed) return YES;
-    Class cls = NSClassFromString(@"LitSplashAdManager");
+static BOOL InstallSplashGate(NSString *className, _Atomic(unsigned) *blocks) {
+    Class cls = NSClassFromString(className);
     SEL selector = NSSelectorFromString(@"isAdDisabled");
     Method method = class_getInstanceMethod(cls, selector);
     // Litmatch 7.79.2 uses this gate before requesting or showing cached ads.
     if (!method || strcmp(method_getTypeEncoding(method), "B16@0:8") != 0) return NO;
     IMP original = method_getImplementation(method);
     IMP wrapper = imp_implementationWithBlock(^BOOL(id receiver) {
-        return [NSUserDefaults.standardUserDefaults boolForKey:BannerSetting] ||
-            ((BOOL (*)(id, SEL))original)(receiver, selector);
+        if ([NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
+            atomic_fetch_add_explicit(blocks, 1, memory_order_relaxed);
+            return YES;
+        }
+        return ((BOOL (*)(id, SEL))original)(receiver, selector);
     });
     class_replaceMethod(cls, selector, wrapper, method_getTypeEncoding(method));
-    installed = YES;
     return YES;
 }
 
 typedef void (^LMAdLoadCompletion)(id, NSError *);
 
 static void InstallAppOpenFilter(void) {
-    if (InstallSplashGate()) return;
+    if (!launchGateInstalled)
+        launchGateInstalled = InstallSplashGate(@"LitSplashAdManager", &launchBlocks);
+    if (!returnGateInstalled)
+        returnGateInstalled = InstallSplashGate(@"LitHotStartAdManager", &returnBlocks);
+    if (launchGateInstalled && returnGateInstalled) return;
     static BOOL installedFilter;
     if (installedFilter) return;
     Class adClass = NSClassFromString(@"GADAppOpenAd");
@@ -120,6 +128,18 @@ static BOOL IsBanner(UIView *view) {
                 [self hideBannersInView:window.rootViewController.viewIfLoaded];
         }
     }
+    [self updateAdStatus];
+}
+
+- (void)updateAdStatus {
+    if (self.adPanel.hidden || !self.adStatus) return;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
+        self.adStatus.text = @"Đang tắt.";
+        return;
+    }
+    NSString *launch = launchGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&launchBlocks)] : @"chưa gắn";
+    NSString *resume = returnGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&returnBlocks)] : @"chưa gắn";
+    self.adStatus.text = [NSString stringWithFormat:@"Lượt kiểm tra đã chặn phiên này\nMở app: %@   •   Quay lại: %@", launch, resume];
 }
 
 - (void)applyBannerSetting {
@@ -138,6 +158,7 @@ static BOOL IsBanner(UIView *view) {
         self.bannerTimer = nil;
         for (UIView *view in self.hiddenBanners) view.hidden = NO;
         [self.hiddenBanners removeAllObjects];
+        [self updateAdStatus];
     }
 }
 
@@ -287,11 +308,16 @@ static BOOL IsBanner(UIView *view) {
     bannerRow.alignment = UIStackViewAlignmentCenter;
     bannerRow.spacing = 12;
     UILabel *bannerHint = [UILabel new];
-    bannerHint.text = @"Ẩn banner nhận diện được và bỏ qua quảng cáo mở app. Khởi động lại Litmatch sau khi đổi.";
+    bannerHint.text = @"Ẩn banner nhận diện được và chặn quảng cáo khi mở hoặc quay lại app.";
     bannerHint.textColor = Accent();
     bannerHint.font = [UIFont systemFontOfSize:13];
     bannerHint.numberOfLines = 0;
-    UIStackView *adPanel = [[UIStackView alloc] initWithArrangedSubviews:@[bannerRow, bannerHint]];
+    UILabel *adStatus = [UILabel new];
+    adStatus.numberOfLines = 0;
+    adStatus.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    adStatus.textColor = UIColor.whiteColor;
+    self.adStatus = adStatus;
+    UIStackView *adPanel = [[UIStackView alloc] initWithArrangedSubviews:@[bannerRow, bannerHint, adStatus]];
     adPanel.axis = UILayoutConstraintAxisVertical;
     adPanel.spacing = 8;
     adPanel.hidden = YES;
@@ -334,6 +360,7 @@ static BOOL IsBanner(UIView *view) {
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
     self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
     self.adPanel.hidden = sender.selectedSegmentIndex != 2;
+    [self updateAdStatus];
     if (self.checkPanel.hidden) {
         [self stopRecording];
         [self.player stop];
@@ -452,6 +479,7 @@ static BOOL IsBanner(UIView *view) {
 
 __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{BannerSetting: @YES}];
         LMInstallVoiceHooks();
         InstallAppOpenFilter();
         static VoiceMenu *menu;
