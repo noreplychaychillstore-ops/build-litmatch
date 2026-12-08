@@ -6,7 +6,7 @@
 #include <string.h>
 
 // Objective-C encodings verified in the Litmatch 7.79.2 frameworks.
-@protocol LMAgoraEngine
+@protocol LMAgoraEngine <NSObject>
 - (BOOL)setAudioDataFrame:(id)observer;
 - (id)agoraAudioFrameDelegate;
 @end
@@ -19,7 +19,7 @@
 - (NSInteger)samplesPerSec;
 @end
 
-@protocol LMAgoraParams
+@protocol LMAgoraParams <NSObject>
 - (void)setSampleRate:(NSInteger)value;
 - (void)setChannel:(NSInteger)value;
 - (void)setMode:(NSInteger)value;
@@ -32,12 +32,12 @@
 - (int)channels;
 @end
 
-@protocol LMTRTCCloud
+@protocol LMTRTCCloud <NSObject>
 - (void)setAudioFrameDelegate:(id)observer;
 - (void)setVoiceChangerType:(NSInteger)value;
 @end
 
-@protocol LMTRTCFrameDelegate
+@protocol LMTRTCFrameDelegate <NSObject>
 - (void)onLocalProcessedAudioFrame:(id)frame;
 @end
 
