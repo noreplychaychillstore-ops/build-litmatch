@@ -11,6 +11,8 @@
 @protocol LMRecordingConfiguration
 - (void)setFilePath:(NSString *)path;
 - (void)setRecordingPosition:(NSInteger)position;
+- (void)setRecordingSampleRate:(NSInteger)sampleRate;
+- (void)setRecordingChannel:(NSInteger)channel;
 @end
 
 static __weak id activeEngine;
@@ -76,6 +78,7 @@ static void InstallAgoraHook(void) {
 @property(nonatomic, copy) NSString *recordPath;
 @property(nonatomic) BOOL recordingReady;
 @property(nonatomic, strong) id<LMRecordingEngine> recordingEngine;
+@property(nonatomic, strong) id recordingConfiguration;
 @property(nonatomic, strong) AVAudioPlayer *player;
 @property(nonatomic, strong) NSTimer *recordTimer;
 @property(nonatomic, weak) UIStackView *presetRows;
@@ -368,11 +371,24 @@ static BOOL IsBanner(UIView *view) {
         [self refresh:@"Không tìm thấy bộ ghi Agora. Hãy vào cuộc gọi Agora trước."];
         return;
     }
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *caches = [files URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *directory = [caches URLByAppendingPathComponent:@"LMVoiceMenu" isDirectory:YES];
+    NSError *directoryError = nil;
+    if (!directory || ![files createDirectoryAtURL:directory withIntermediateDirectories:YES
+        attributes:nil error:&directoryError]) {
+        [self refresh:[NSString stringWithFormat:@"Không tạo được thư mục thu (iOS %ld).", (long)directoryError.code]];
+        return;
+    }
     NSString *name = [NSString stringWithFormat:@"voice-check-%@.wav", NSUUID.UUID.UUIDString];
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    NSString *path = [directory URLByAppendingPathComponent:name].path;
     [(id<LMRecordingConfiguration>)config setFilePath:path];
     // AgoraAudioRecordingPositionRecording: local mic only.
     [(id<LMRecordingConfiguration>)config setRecordingPosition:1];
+    if ([config respondsToSelector:@selector(setRecordingSampleRate:)])
+        [(id<LMRecordingConfiguration>)config setRecordingSampleRate:32000];
+    if ([config respondsToSelector:@selector(setRecordingChannel:)])
+        [(id<LMRecordingConfiguration>)config setRecordingChannel:1];
     int result = [(id<LMRecordingEngine>)engine startAudioRecordingWithConfig:config];
     if (result != 0) {
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
@@ -383,6 +399,7 @@ static BOOL IsBanner(UIView *view) {
     self.recordPath = path;
     self.recordingReady = NO;
     self.recordingEngine = engine;
+    self.recordingConfiguration = config;
     __weak VoiceMenu *weakSelf = self;
     self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
         [weakSelf stopRecording];
@@ -396,12 +413,13 @@ static BOOL IsBanner(UIView *view) {
     self.recordTimer = nil;
     int result = [self.recordingEngine stopAudioRecording];
     self.recordingEngine = nil;
+    self.recordingConfiguration = nil;
     if (result != 0) {
         [self refresh:[NSString stringWithFormat:@"Agora báo lỗi khi dừng thu (%d).", result]];
         return;
     }
     [self refresh:@"Đang lưu bản thu…"];
-    [self waitForRecording:self.recordPath attempts:12];
+    [self waitForRecording:self.recordPath attempts:20];
 }
 
 - (void)waitForRecording:(NSString *)path attempts:(NSUInteger)attempts {
@@ -425,7 +443,7 @@ static BOOL IsBanner(UIView *view) {
         return;
     }
     if (!size) {
-        [self refresh:[NSString stringWithFormat:@"Agora không lưu được file thu (iOS %ld).",
+        [self refresh:[NSString stringWithFormat:@"Agora chưa tạo file (iOS %ld). Kiểm tra cuộc gọi Agora đang diễn ra và mic đang bật.",
             (long)fileError.code]];
     } else if (!probe && decodeError) {
         [self refresh:[NSString stringWithFormat:@"iOS không đọc được file thu (%@ %ld).",
