@@ -35,6 +35,7 @@ static UIColor *Accent(void) {
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
 static _Atomic(unsigned) launchBlocks, returnBlocks;
+static _Atomic(unsigned) googleBlocks;
 static BOOL launchGateInstalled, returnGateInstalled;
 
 static BOOL InstallSplashGate(NSString *className, _Atomic(unsigned) *blocks) {
@@ -56,41 +57,105 @@ static BOOL InstallSplashGate(NSString *className, _Atomic(unsigned) *blocks) {
 }
 
 typedef void (^LMAdLoadCompletion)(id, NSError *);
+typedef void (^LMAdRewardHandler)(void);
 
-static void InstallAppOpenFilter(void) {
+static BOOL AdBlockingEnabled(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:BannerSetting];
+}
+
+static NSError *SkippedAd(void) {
+    atomic_fetch_add_explicit(&googleBlocks, 1, memory_order_relaxed);
+    return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
+        userInfo:@{NSLocalizedDescriptionKey: @"Quảng cáo đã bị chặn."}];
+}
+
+static void FailAdLoad(LMAdLoadCompletion completion) {
+    NSError *error = SkippedAd();
+    if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); });
+}
+
+static void FailAdPresentation(id ad, SEL failed, IMP callback) {
+    NSError *error = SkippedAd();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ((void (*)(id, SEL, id, NSError *))callback)(ad, failed, ad, error);
+    });
+}
+
+static BOOL InstallGoogleFilters(NSString *name, BOOL rewarded) {
+    Class cls = NSClassFromString(name);
+    if (!cls) return NO;
+
+    SEL load = NSSelectorFromString(@"loadWithAdUnitID:request:completionHandler:");
+    Method method = class_getClassMethod(cls, load);
+    if (method && strcmp(method_getTypeEncoding(method), "v40@0:8@16@24@?32") == 0) {
+        IMP original = method_getImplementation(method);
+        IMP wrapper = imp_implementationWithBlock(^(id receiver, id unit, id request, LMAdLoadCompletion completion) {
+            if (AdBlockingEnabled()) {
+                FailAdLoad(completion);
+            } else {
+                ((void (*)(id, SEL, id, id, LMAdLoadCompletion))original)(receiver, load, unit, request, completion);
+            }
+        });
+        class_replaceMethod(object_getClass(cls), load, wrapper, method_getTypeEncoding(method));
+    }
+
+    SEL loadResponse = NSSelectorFromString(@"loadWithAdResponseString:completionHandler:");
+    method = class_getClassMethod(cls, loadResponse);
+    if (method && strcmp(method_getTypeEncoding(method), "v32@0:8@16@?24") == 0) {
+        IMP original = method_getImplementation(method);
+        IMP wrapper = imp_implementationWithBlock(^(id receiver, id response, LMAdLoadCompletion completion) {
+            if (AdBlockingEnabled()) {
+                FailAdLoad(completion);
+            } else {
+                ((void (*)(id, SEL, id, LMAdLoadCompletion))original)(receiver, loadResponse, response, completion);
+            }
+        });
+        class_replaceMethod(object_getClass(cls), loadResponse, wrapper, method_getTypeEncoding(method));
+    }
+
+    SEL present = NSSelectorFromString(rewarded ? @"presentFromRootViewController:userDidEarnRewardHandler:"
+                                               : @"presentFromRootViewController:");
+    SEL failed = NSSelectorFromString(@"ad:didFailToPresentFullScreenContentWithError:");
+    method = class_getInstanceMethod(cls, present);
+    Method failure = class_getInstanceMethod(cls, failed);
+    const char *expected = rewarded ? "v32@0:8@16@?24" : "v24@0:8@16";
+    if (method && failure && strcmp(method_getTypeEncoding(method), expected) == 0 &&
+        strcmp(method_getTypeEncoding(failure), "v32@0:8@16@24") == 0) {
+        IMP original = method_getImplementation(method);
+        IMP callback = method_getImplementation(failure);
+        IMP wrapper;
+        if (rewarded) {
+            wrapper = imp_implementationWithBlock(^(id receiver, id root, LMAdRewardHandler reward) {
+                if (AdBlockingEnabled()) {
+                    FailAdPresentation(receiver, failed, callback);
+                } else {
+                    ((void (*)(id, SEL, id, LMAdRewardHandler))original)(receiver, present, root, reward);
+                }
+            });
+        } else {
+            wrapper = imp_implementationWithBlock(^(id receiver, id root) {
+                if (AdBlockingEnabled()) {
+                    FailAdPresentation(receiver, failed, callback);
+                } else {
+                    ((void (*)(id, SEL, id))original)(receiver, present, root);
+                }
+            });
+        }
+        class_replaceMethod(cls, present, wrapper, method_getTypeEncoding(method));
+    }
+    return YES;
+}
+
+static void InstallAdFilters(void) {
     if (!launchGateInstalled)
         launchGateInstalled = InstallSplashGate(@"LitSplashAdManager", &launchBlocks);
     if (!returnGateInstalled)
         returnGateInstalled = InstallSplashGate(@"LitHotStartAdManager", &returnBlocks);
-    if (launchGateInstalled && returnGateInstalled) return;
-    static BOOL installedFilter;
-    if (installedFilter) return;
-    Class adClass = NSClassFromString(@"GADAppOpenAd");
-    SEL selector = NSSelectorFromString(@"loadWithAdUnitID:request:completionHandler:");
-    Method method = class_getClassMethod(adClass, selector);
-    if (!method) return;
-    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
-    if (signature.numberOfArguments != 5 || signature.methodReturnType[0] != 'v' ||
-        [signature getArgumentTypeAtIndex:2][0] != '@' ||
-        [signature getArgumentTypeAtIndex:3][0] != '@' ||
-        strcmp([signature getArgumentTypeAtIndex:4], "@?") != 0) return;
-
-    IMP original = method_getImplementation(method);
-    IMP wrapper = imp_implementationWithBlock(^(id receiver, NSString *unit, id request,
-                                                LMAdLoadCompletion completion) {
-        if (![NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
-            ((void (*)(id, SEL, NSString *, id, LMAdLoadCompletion))original)(
-                receiver, selector, unit, request, completion);
-            return;
-        }
-        if (completion) {
-            NSError *skipped = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
-                userInfo:@{NSLocalizedDescriptionKey: @"Đã bỏ qua quảng cáo mở app."}];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, skipped); });
-        }
-    });
-    class_replaceMethod(object_getClass(adClass), selector, wrapper, method_getTypeEncoding(method));
-    installedFilter = YES;
+    static BOOL appOpen, interstitial, reward, rewardInterstitial;
+    if (!appOpen) appOpen = InstallGoogleFilters(@"GADAppOpenAd", NO);
+    if (!interstitial) interstitial = InstallGoogleFilters(@"GADInterstitialAd", NO);
+    if (!reward) reward = InstallGoogleFilters(@"GADRewardedAd", YES);
+    if (!rewardInterstitial) rewardInterstitial = InstallGoogleFilters(@"GADRewardedInterstitialAd", YES);
 }
 
 static BOOL IsBanner(UIView *view) {
@@ -139,11 +204,11 @@ static BOOL IsBanner(UIView *view) {
     }
     NSString *launch = launchGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&launchBlocks)] : @"chưa gắn";
     NSString *resume = returnGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&returnBlocks)] : @"chưa gắn";
-    self.adStatus.text = [NSString stringWithFormat:@"Lượt kiểm tra đã chặn phiên này\nMở app: %@   •   Quay lại: %@", launch, resume];
+    self.adStatus.text = [NSString stringWithFormat:@"Lượt kiểm tra đã chặn phiên này\nMở app: %@   •   Quay lại: %@   •   Google: %u", launch, resume, atomic_load(&googleBlocks)];
 }
 
 - (void)applyBannerSetting {
-    InstallAppOpenFilter();
+    InstallAdFilters();
     if ([NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
         if (!self.hiddenBanners) self.hiddenBanners = [NSHashTable weakObjectsHashTable];
         if (!self.bannerTimer) {
@@ -308,7 +373,7 @@ static BOOL IsBanner(UIView *view) {
     bannerRow.alignment = UIStackViewAlignmentCenter;
     bannerRow.spacing = 12;
     UILabel *bannerHint = [UILabel new];
-    bannerHint.text = @"Ẩn banner nhận diện được và chặn quảng cáo khi mở hoặc quay lại app.";
+    bannerHint.text = @"Ẩn banner nhận diện được và chặn quảng cáo Google. Chặn video thưởng cũng tắt phần thưởng của video đó.";
     bannerHint.textColor = Accent();
     bannerHint.font = [UIFont systemFontOfSize:13];
     bannerHint.numberOfLines = 0;
@@ -481,7 +546,7 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
         [NSUserDefaults.standardUserDefaults registerDefaults:@{BannerSetting: @YES}];
         LMInstallVoiceHooks();
-        InstallAppOpenFilter();
+        InstallAdFilters();
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
         dispatch_async(dispatch_get_main_queue(), ^{
