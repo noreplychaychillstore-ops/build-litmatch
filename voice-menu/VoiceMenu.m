@@ -36,6 +36,7 @@
 @property(nonatomic, strong) AVAudioRecorder *recorder;
 @property(nonatomic, strong) AVAudioPlayer *player;
 @property(nonatomic, strong) NSTimer *recordTimer;
+@property(nonatomic, strong) NSTimer *distortionStatusTimer;
 @property(nonatomic, copy) AVAudioSessionCategory previousAudioCategory;
 @property(nonatomic, copy) AVAudioSessionMode previousAudioMode;
 @property(nonatomic) AVAudioSessionRouteSharingPolicy previousAudioPolicy;
@@ -69,8 +70,13 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
         frameCapacity:(AVAudioFrameCount)frames];
     if (!buffer || ![file readIntoBuffer:buffer error:NULL] || !buffer.int16ChannelData) return nil;
     int16_t *samples = buffer.int16ChannelData[0];
+    if (voice == LMVoiceDistortion) {
+        LMVoiceDSP dsp = {0};
+        LMProcessVoice(&dsp, samples, buffer.frameLength, rate, 1, LMVoiceDistortion);
+        return LMVoiceCheckWAV(samples, buffer.frameLength, rate);
+    }
 #if LM_OPENVOICE_ASSETS
-    if (voice == 2) {
+    if (voice == LMVoiceFemale) {
         NSError *error = nil;
         NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
         if (!audio) {
@@ -583,7 +589,7 @@ static BOOL IsBanner(UIView *view) {
     [card addArrangedSubview:row];
     self.presetRows = row;
     NSMutableArray<UIButton *> *choices = [NSMutableArray array];
-    NSArray<NSString *> *labels = @[@"Gốc", @"Nam", @"Nữ"];
+    NSArray<NSString *> *labels = @[@"Gốc", @"Nam", @"Nữ", @"Phá"];
     for (NSUInteger i = 0; i < labels.count; i++) {
         UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
         config.title = labels[i];
@@ -740,7 +746,7 @@ static BOOL IsBanner(UIView *view) {
         self.seedPairingField.hidden = YES;
     }
 #if LM_OPENVOICE_ASSETS
-    if (!seed && self.selectedVoice == 2 && !LMActiveVoiceRoute()) {
+    if (!seed && self.selectedVoice == LMVoiceFemale && !LMActiveVoiceRoute()) {
         if (@available(iOS 16.0, *)) {
             // The bundled Core ML model can load on this OS.
         } else {
@@ -955,13 +961,39 @@ static BOOL IsBanner(UIView *view) {
     [gesture setTranslation:CGPointZero inView:overlay];
 }
 
-- (void)refresh:(NSString *)message {
-    if (!message && self.presetRows && !self.presetRows.hidden) {
-        NSString *route = LMActiveVoiceRoute();
-        if (route) message = [NSString stringWithFormat:@"Đường mic trực tiếp · %@", route];
+- (NSString *)liveVoiceStatus {
+    NSString *route = LMActiveVoiceRoute();
+    if (self.selectedVoice != LMVoiceDistortion) {
+        return route ? [NSString stringWithFormat:@"Đường mic trực tiếp · %@", route] : nil;
     }
+    if (!route) return @"Phá đã bật · Đang chờ vào phòng hoặc kết nối cuộc gọi.";
+    if (!LMVoiceDistortionAvailable()) {
+        return [NSString stringWithFormat:@"Đường mic %@ chưa cho chỉnh âm thanh gửi đi.", route];
+    }
+    if (LMVoiceDistortionActive()) {
+        return [NSString stringWithFormat:@"Phá đang xử lý mic gửi đi · %@", route];
+    }
+    return [NSString stringWithFormat:@"Đang chờ khung mic · %@", route];
+}
+
+- (void)refresh:(NSString *)message {
+    BOOL functionsVisible = self.presetRows && !self.presetRows.hidden;
+    if (!message && functionsVisible) message = [self liveVoiceStatus];
     self.status.text = message;
     self.status.hidden = self.status.text.length == 0;
+    if (functionsVisible && self.selectedVoice == LMVoiceDistortion) {
+        if (!self.distortionStatusTimer) {
+            __weak VoiceMenu *weakSelf = self;
+            self.distortionStatusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                VoiceMenu *menu = weakSelf;
+                menu.status.text = [menu liveVoiceStatus];
+                menu.status.hidden = menu.status.text.length == 0;
+            }];
+        }
+    } else {
+        [self.distortionStatusTimer invalidate];
+        self.distortionStatusTimer = nil;
+    }
     BOOL pending = self.requestingMicrophone || self.pendingPreview;
     self.recordButton.enabled = !pending;
     BOOL seed = self.previewPreset.selectedSegmentIndex > 0;
@@ -989,13 +1021,15 @@ static BOOL IsBanner(UIView *view) {
 
 - (void)choose:(UIButton *)choice {
     NSUInteger index = (NSUInteger)choice.tag;
-    if (index > 2) return;
+    if (index > LMVoiceDistortion) return;
     self.selectedVoice = index;
     LMSelectVoice(index);
     [self refresh:nil];
 }
 
 - (void)close {
+    [self.distortionStatusTimer invalidate];
+    self.distortionStatusTimer = nil;
     self.checkPanel.hidden = YES;
     [self stopRecording];
     self.pendingPreview = nil;
