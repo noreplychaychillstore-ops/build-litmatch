@@ -182,6 +182,9 @@ int main(void) {
         LMVoiceDSP dsp = {0};
         LMProcessVoice(&dsp, expected, 480, 48000, 1, LMVoiceDistortion);
         NSCAssert(memcmp(expected, original, sizeof original), @"Phá did not change the test PCM");
+        for (size_t i = 0; i < sizeof expected / sizeof expected[0]; ++i) {
+            NSCAssert(abs((int)expected[i]) <= LMVoiceDistortionPeak, @"Phá exceeded its peak ceiling");
+        }
 
         agora = [AgoraRtcEngineKit new];
         [agora joinChannelByToken:@"" channelId:@"mock" info:@"" uid:1 joinSuccess:nil];

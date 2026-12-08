@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { LMVoiceRingSize = 4096 };
+enum { LMVoiceRingSize = 4096, LMVoiceDistortionPeak = 24576 };
 
 typedef enum {
     LMVoiceOriginal,
@@ -16,6 +16,8 @@ typedef struct {
     float ring[2][LMVoiceRingSize];
     float bass[2];
     float presence[2];
+    float subBass[2];
+    float bassTone[2];
     float phase;
     unsigned write;
     int mode, rate, channels;
