@@ -1,7 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
-#include <stdatomic.h>
 #import <string.h>
 #import "VoiceRoutes.h"
 
@@ -9,8 +8,6 @@
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UILabel *status;
 @property(nonatomic, weak) UIStackView *checkPanel;
-@property(nonatomic, weak) UIStackView *adPanel;
-@property(nonatomic, weak) UILabel *adStatus;
 @property(nonatomic, strong) NSTimer *bannerTimer;
 @property(nonatomic, strong) NSHashTable<UIView *> *hiddenBanners;
 @property(nonatomic, weak) UIButton *recordButton;
@@ -34,11 +31,9 @@ static UIColor *Accent(void) {
 }
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
-static _Atomic(unsigned) launchBlocks, returnBlocks;
-static _Atomic(unsigned) googleBlocks;
 static BOOL launchGateInstalled, returnGateInstalled;
 
-static BOOL InstallSplashGate(NSString *className, _Atomic(unsigned) *blocks) {
+static BOOL InstallSplashGate(NSString *className) {
     Class cls = NSClassFromString(className);
     SEL selector = NSSelectorFromString(@"isAdDisabled");
     Method method = class_getInstanceMethod(cls, selector);
@@ -47,7 +42,6 @@ static BOOL InstallSplashGate(NSString *className, _Atomic(unsigned) *blocks) {
     IMP original = method_getImplementation(method);
     IMP wrapper = imp_implementationWithBlock(^BOOL(id receiver) {
         if ([NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
-            atomic_fetch_add_explicit(blocks, 1, memory_order_relaxed);
             return YES;
         }
         return ((BOOL (*)(id, SEL))original)(receiver, selector);
@@ -64,7 +58,6 @@ static BOOL AdBlockingEnabled(void) {
 }
 
 static NSError *SkippedAd(void) {
-    atomic_fetch_add_explicit(&googleBlocks, 1, memory_order_relaxed);
     return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
         userInfo:@{NSLocalizedDescriptionKey: @"Quảng cáo đã bị chặn."}];
 }
@@ -148,9 +141,9 @@ static BOOL InstallGoogleFilters(NSString *name, BOOL rewarded) {
 
 static void InstallAdFilters(void) {
     if (!launchGateInstalled)
-        launchGateInstalled = InstallSplashGate(@"LitSplashAdManager", &launchBlocks);
+        launchGateInstalled = InstallSplashGate(@"LitSplashAdManager");
     if (!returnGateInstalled)
-        returnGateInstalled = InstallSplashGate(@"LitHotStartAdManager", &returnBlocks);
+        returnGateInstalled = InstallSplashGate(@"LitHotStartAdManager");
     static BOOL appOpen, interstitial, reward, rewardInterstitial;
     if (!appOpen) appOpen = InstallGoogleFilters(@"GADAppOpenAd", NO);
     if (!interstitial) interstitial = InstallGoogleFilters(@"GADInterstitialAd", NO);
@@ -193,18 +186,6 @@ static BOOL IsBanner(UIView *view) {
                 [self hideBannersInView:window.rootViewController.viewIfLoaded];
         }
     }
-    [self updateAdStatus];
-}
-
-- (void)updateAdStatus {
-    if (self.adPanel.hidden || !self.adStatus) return;
-    if (![NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
-        self.adStatus.text = @"Đang tắt.";
-        return;
-    }
-    NSString *launch = launchGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&launchBlocks)] : @"chưa gắn";
-    NSString *resume = returnGateInstalled ? [NSString stringWithFormat:@"%u", atomic_load(&returnBlocks)] : @"chưa gắn";
-    self.adStatus.text = [NSString stringWithFormat:@"Lượt kiểm tra đã chặn phiên này\nMở app: %@   •   Quay lại: %@   •   Google: %u", launch, resume, atomic_load(&googleBlocks)];
 }
 
 - (void)applyBannerSetting {
@@ -223,7 +204,6 @@ static BOOL IsBanner(UIView *view) {
         self.bannerTimer = nil;
         for (UIView *view in self.hiddenBanners) view.hidden = NO;
         [self.hiddenBanners removeAllObjects];
-        [self updateAdStatus];
     }
 }
 
@@ -301,13 +281,8 @@ static BOOL IsBanner(UIView *view) {
     ]];
 
     UIView *header = [UIView new];
-    [header.heightAnchor constraintEqualToConstant:44].active = YES;
+    [header.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     [card addArrangedSubview:header];
-    UIView *handle = [UIView new];
-    handle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
-    handle.layer.cornerRadius = 2.5;
-    handle.translatesAutoresizingMaskIntoConstraints = NO;
-    [header addSubview:handle];
     [header addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
@@ -317,11 +292,7 @@ static BOOL IsBanner(UIView *view) {
     [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:close];
     [NSLayoutConstraint activateConstraints:@[
-        [handle.centerXAnchor constraintEqualToAnchor:header.centerXAnchor],
-        [handle.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-        [handle.widthAnchor constraintEqualToConstant:38],
-        [handle.heightAnchor constraintEqualToConstant:5],
-        [close.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [close.topAnchor constraintEqualToAnchor:header.topAnchor],
         [close.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
         [close.heightAnchor constraintEqualToConstant:44],
         [close.widthAnchor constraintEqualToConstant:44]
@@ -329,12 +300,19 @@ static BOOL IsBanner(UIView *view) {
     UILabel *title = [UILabel new];
     title.text = @"30x10th Fake giọng Litmatch";
     title.numberOfLines = 0;
-    title.textAlignment = NSTextAlignmentCenter;
     title.textColor = UIColor.whiteColor;
-    title.font = [UIFont boldSystemFontOfSize:24];
+    title.font = [UIFont boldSystemFontOfSize:20];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
-    [card addArrangedSubview:title];
-    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Check Voice", @"Quảng cáo"]];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:title];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [title.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-4],
+        [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [title.topAnchor constraintGreaterThanOrEqualToAnchor:header.topAnchor constant:4],
+        [title.bottomAnchor constraintLessThanOrEqualToAnchor:header.bottomAnchor constant:-4]
+    ]];
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Chức Năng", @"Check Voice"]];
     tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     tabs.selectedSegmentIndex = 0;
     [tabs addTarget:self action:@selector(changeTab:) forControlEvents:UIControlEventValueChanged];
@@ -379,22 +357,7 @@ static BOOL IsBanner(UIView *view) {
     UIStackView *bannerRow = [[UIStackView alloc] initWithArrangedSubviews:@[bannerLabel, bannerSwitch]];
     bannerRow.alignment = UIStackViewAlignmentCenter;
     bannerRow.spacing = 12;
-    UILabel *bannerHint = [UILabel new];
-    bannerHint.text = @"Ẩn banner nhận diện được và chặn quảng cáo Google. Chặn video thưởng cũng tắt phần thưởng của video đó.";
-    bannerHint.textColor = Accent();
-    bannerHint.font = [UIFont systemFontOfSize:13];
-    bannerHint.numberOfLines = 0;
-    UILabel *adStatus = [UILabel new];
-    adStatus.numberOfLines = 0;
-    adStatus.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
-    adStatus.textColor = UIColor.whiteColor;
-    self.adStatus = adStatus;
-    UIStackView *adPanel = [[UIStackView alloc] initWithArrangedSubviews:@[bannerRow, bannerHint, adStatus]];
-    adPanel.axis = UILayoutConstraintAxisVertical;
-    adPanel.spacing = 8;
-    adPanel.hidden = YES;
-    self.adPanel = adPanel;
-    [card addArrangedSubview:adPanel];
+    [bannerRow.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     UILabel *status = [UILabel new];
     status.textColor = Accent();
     status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
@@ -423,6 +386,7 @@ static BOOL IsBanner(UIView *view) {
         [row addArrangedSubview:choice];
         [choices addObject:choice];
     }
+    [row addArrangedSubview:bannerRow];
     self.choices = choices;
     [card addArrangedSubview:status];
     [self refresh:nil];
@@ -431,8 +395,6 @@ static BOOL IsBanner(UIView *view) {
 - (void)changeTab:(UISegmentedControl *)sender {
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
     self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
-    self.adPanel.hidden = sender.selectedSegmentIndex != 2;
-    [self updateAdStatus];
     if (self.checkPanel.hidden) {
         [self stopRecording];
         [self.player stop];
@@ -511,7 +473,7 @@ static BOOL IsBanner(UIView *view) {
 
 - (void)refresh:(NSString *)message {
     self.status.text = message;
-    self.status.hidden = self.status.text.length == 0 || (self.adPanel && !self.adPanel.hidden);
+    self.status.hidden = self.status.text.length == 0;
     UIButtonConfiguration *recordStyle = self.recordButton.configuration;
     recordStyle.title = self.recording ? @"Dừng thu" : @"Thu thử";
     recordStyle.image = [UIImage systemImageNamed:self.recording ? @"stop.fill" : @"mic.fill"];
