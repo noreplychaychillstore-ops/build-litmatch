@@ -600,7 +600,7 @@ static BOOL IsBanner(UIView *view) {
     if (index > 2) return;
     self.selectedVoice = index;
     LMSelectVoice(index);
-    [self refresh:LMActiveVoiceRoute() ? nil : @"Đã chọn giọng. Chưa có mẫu mic từ cuộc gọi."];
+    [self refresh:nil];
 }
 
 - (void)close {
