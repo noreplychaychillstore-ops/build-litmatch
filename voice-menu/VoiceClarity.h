@@ -22,7 +22,7 @@ public:
         energy += envelopeStep * (original * original - energy);
         edgeEnergy += envelopeStep * (edge * edge - edgeEnergy);
         const float ratio = edgeEnergy / std::max(energy, 0.000001f);
-        const float consonant = std::clamp((ratio - startRatio) / ratioSpan, 0.0f, 1.0f);
+        const float consonant = std::max(0.0f, std::min(1.0f, (ratio - startRatio) / ratioSpan));
         blend += blendStep * (consonant - blend);
         return converted + blend * (original - converted);
     }
