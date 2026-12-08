@@ -245,7 +245,8 @@ static id CurrentEngine(void) {
 }
 
 - (void)refresh:(NSString *)message {
-    self.status.text = message ?: (CurrentEngine() ? @"Agora đã sẵn sàng" : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
+    self.status.text = message ?: (CurrentEngine() ? nil : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
+    self.status.hidden = self.status.text.length == 0;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == selected;
         UIButtonConfiguration *config = choice.configuration;
