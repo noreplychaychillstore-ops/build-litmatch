@@ -15,24 +15,54 @@ static float sample_at(const float *ring, unsigned head, float delay) {
         (3.0f*(p1 - p2) + p3 - p0)));
 }
 
+float LMVoicePitchRatio(int mode) {
+    static const float ratios[] = {1.0f, 0.92f, 1.23f};
+    return mode >= LMVoiceOriginal && mode <= LMVoiceFemale ? ratios[mode] : 1.0f;
+}
+
+static void ProcessDistortion(LMVoiceDSP *s, int16_t *pcm, size_t frames, int rate, int channels) {
+    const float bassStep = 1.0f - expf(-6.2831853f * 220.0f / rate);
+    const float presenceStep = 1.0f - expf(-6.2831853f * 2200.0f / rate);
+    const float drive = 48.0f;
+    const float quantizationStep = 2048.0f;
+
+    for (size_t frame = 0; frame < frames; ++frame) {
+        for (int channel = 0; channel < channels; ++channel) {
+            size_t index = frame * (size_t)channels + (size_t)channel;
+            float input = pcm[index];
+            s->bass[channel] += bassStep * (input - s->bass[channel]);
+            s->presence[channel] += presenceStep * (input - s->presence[channel]);
+            float high = input - s->presence[channel];
+            float boosted = drive * (input + 1.75f * s->bass[channel] + 1.25f * high);
+            float clipped = fminf(32767.0f, fmaxf(-32768.0f, boosted));
+            float crushed = quantizationStep * roundf(clipped / quantizationStep);
+            pcm[index] = (int16_t)fminf(32767.0f, crushed);
+        }
+    }
+}
+
 void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
                     int rate, int channels, int mode) {
     if (!s || !pcm || rate < 8000 || rate > 48000 || channels < 1 || channels > 2 ||
-        mode < 0 || mode > 2) return;
+        mode < LMVoiceOriginal || mode > LMVoiceDistortion) return;
     if (s->mode != mode || s->rate != rate || s->channels != channels) {
         memset(s, 0, sizeof *s);
         s->rate = rate;
         s->channels = channels;
         s->mode = mode;
     }
-    if (mode == 0) return;
+    if (mode == LMVoiceOriginal) return;
+    if (mode == LMVoiceDistortion) {
+        ProcessDistortion(s, pcm, frames, rate, channels);
+        return;
+    }
 
-    const float ratio = mode == 2 ? 1.23f : 0.92f;
+    const float ratio = LMVoicePitchRatio(mode);
     const float span = rate * 0.033f;
     const float step = (1.0f - ratio) / span;
     const float smoothing = 1.0f - expf(-6.2831853f * 480.0f / rate);
-    const float bassGain = mode == 2 ? 0.82f : 1.13f;
-    const float trebleGain = mode == 2 ? 1.04f : 0.97f;
+    const float bassGain = mode == LMVoiceFemale ? 0.82f : 1.13f;
+    const float trebleGain = mode == LMVoiceFemale ? 1.04f : 0.97f;
 
     for (size_t frame = 0; frame < frames; ++frame) {
         const float a = s->phase;
