@@ -21,14 +21,24 @@ class ConversionWindow(nn.Module):
         self.decoder = voice.dec
         self.zero_g = voice.zero_g
 
-    def forward(self, spectrum, source, target):
+    def forward(self, spectrum, source, target, noise=None):
         mask = torch.ones_like(spectrum[:, :1, :])
         features = self.encoder.pre(spectrum)
         features = self.encoder.enc(features, mask, g=torch.zeros_like(source) if self.zero_g else source)
-        posterior_mean = self.encoder.proj(features).chunk(2, dim=1)[0]
-        latent = self.flow(posterior_mean, mask, g=source)
+        mean, log_scale = self.encoder.proj(features).chunk(2, dim=1)
+        encoded = mean if noise is None else mean + noise * 0.3 * log_scale.exp()
+        latent = self.flow(encoded, mask, g=source)
         result = self.flow(latent, mask, g=target, reverse=True)
         return self.decoder(result, g=torch.zeros_like(target) if self.zero_g else target)
+
+
+class VoiceEmbedding(nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+
+    def forward(self, spectrum):
+        return self.encoder(spectrum.transpose(1, 2)).unsqueeze(-1)
 
 
 def load_model(source, weights):
@@ -63,6 +73,49 @@ def traceable_gate(input_a, input_b, _channels):
     return tanh_input.tanh() * sigmoid_input.sigmoid()
 
 
+def trace_window(converter, inputs):
+    from openvoice import commons
+
+    original_gate = commons.fused_add_tanh_sigmoid_multiply
+    commons.fused_add_tanh_sigmoid_multiply = traceable_gate
+    try:
+        return torch.jit.trace(converter, inputs)
+    finally:
+        commons.fused_add_tanh_sigmoid_multiply = original_gate
+
+
+def export_preview_models(voice, outputs):
+    import coremltools as ct
+
+    outputs.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    with torch.inference_mode():
+        inputs = test_inputs(voice, 220) + (torch.randn((1, 192, 220)),)
+        converter = ConversionWindow(voice).eval()
+        traced_window = trace_window(converter, inputs)
+        ref_input = torch.rand((1, 513, 430)).square()
+        encoder = VoiceEmbedding(voice.ref_enc).eval()
+        traced_ref = torch.jit.trace(encoder, (ref_input,))
+        models = (
+            ("OpenVoiceConvert", "waveform", traced_window, ("spectrum", "source", "target", "noise"), inputs),
+            ("OpenVoiceEmbed", "embedding", traced_ref, ("spectrum",), (ref_input,)),
+        )
+        for name, result, graph, names, values in models:
+            model = ct.convert(graph, source="pytorch", convert_to="mlprogram",
+                               minimum_deployment_target=ct.target.iOS16,
+                               inputs=[ct.TensorType(name=key, shape=arg.shape, dtype=np.float32)
+                                       for key, arg in zip(names, values)],
+                               outputs=[ct.TensorType(name=result, dtype=np.float32)],
+                               compute_precision=ct.precision.FLOAT16)
+            expected = graph(*values).numpy().ravel()
+            converted = model.predict(dict(zip(names, [arg.numpy() for arg in values])))[result].ravel()
+            assert converted.shape == expected.shape and np.isfinite(converted).all()
+            correlation = float(np.dot(converted, expected) / (np.linalg.norm(converted) * np.linalg.norm(expected)))
+            assert correlation > 0.95, (name, correlation)
+            print(f"{name}: Core ML output matches Torch; waveform/feature correlation {correlation:.4f}", flush=True)
+            model.save(str(outputs / f"{name}.mlpackage"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -70,22 +123,19 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--frames", type=int, choices=(33, 48), default=48)
     parser.add_argument("--trace-only", action="store_true")
+    parser.add_argument("--preview-models", action="store_true")
     args = parser.parse_args()
 
     torch.set_num_threads(3)
     voice = load_model(args.source, args.weights)
+    if args.preview_models:
+        export_preview_models(voice, args.output)
+        return
     convert = ConversionWindow(voice).eval()
     with torch.inference_mode():
         inputs = test_inputs(voice, args.frames)
         original = voice.voice_conversion(inputs[0], torch.tensor([args.frames]), inputs[1], inputs[2], tau=0)[0]
-        from openvoice import commons
-
-        original_gate = commons.fused_add_tanh_sigmoid_multiply
-        commons.fused_add_tanh_sigmoid_multiply = traceable_gate
-        try:
-            traced = torch.jit.trace(convert, inputs)
-        finally:
-            commons.fused_add_tanh_sigmoid_multiply = original_gate
+        traced = trace_window(convert, inputs)
         expected = traced(*inputs)
         torch.testing.assert_close(expected, original, atol=1e-5, rtol=1e-4)
     print(f"Verified OpenVoice trace for a {args.frames}-frame window", flush=True)

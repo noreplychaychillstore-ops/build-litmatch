@@ -32,9 +32,9 @@ jobs:
           9652c27e92b6b2a91632590ac9962ef7ae2b712e5c5b7f4c34ec55ee2b37ab9e  weights/checkpoint.pth
           CHECKSUMS
       - name: Convert and measure the Core ML model
-        run: python -u voice-preview/export_openvoice_coreml.py "$RUNNER_TEMP/openvoice" weights OpenVoiceWindow.mlpackage
+        run: python -u voice-preview/export_openvoice_coreml.py "$RUNNER_TEMP/openvoice" weights PreviewModels --preview-models
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: OpenVoice-CoreML-benchmark
-          path: OpenVoiceWindow.mlpackage/
+          name: OpenVoice-CoreML-preview-models
+          path: PreviewModels/
           if-no-files-found: error
