@@ -33,10 +33,15 @@ jobs:
           python voice-preview/check_seed_bridge.py "$RUNNER_TEMP/check-seed-client"
       - name: Verify live mic route lifecycle and local preview
         run: |
-          xcrun --sdk macosx clang -fobjc-arc -Ivoice-menu -framework Foundation \
-            voice-preview/check_live_voice.m voice-menu/VoiceRoutes.m voice-menu/VoicePCM.c \
+          xcrun --sdk macosx clang -fobjc-arc -Ivoice-menu -framework Foundation -lc++ \
+            -Ivoice-menu/third_party -Ivoice-menu/third_party/signalsmith-stretch \
+            voice-preview/check_live_voice.m voice-menu/VoiceRoutes.m voice-menu/VoicePCM.c voice-menu/VoiceLive.cpp \
             -o "$RUNNER_TEMP/check-live-voice"
           "$RUNNER_TEMP/check-live-voice"
+          xcrun --sdk macosx clang++ -std=c++17 -O2 \
+            -Ivoice-menu -Ivoice-menu/third_party -Ivoice-menu/third_party/signalsmith-stretch \
+            voice-preview/check_live_female.cpp voice-menu/VoiceLive.cpp -o "$RUNNER_TEMP/check-live-female"
+          "$RUNNER_TEMP/check-live-female"
       - name: Install conversion tools
         if: runner.arch == 'ARM64'
         run: python -m pip install coremltools==8.3.0 torch==2.5.1 numpy==1.26.4

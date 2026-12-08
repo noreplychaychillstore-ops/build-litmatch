@@ -122,7 +122,7 @@ static void RunMainQueue(void) {
 int main(void) {
     @autoreleasepool {
         LMInstallVoiceHooks();
-        LMSelectVoice(2);
+        LMSelectVoice(LMVoiceMale);
         AgoraRtcEngineKit *agora = [AgoraRtcEngineKit new];
         MockAgoraHostObserver *hostObserver = [MockAgoraHostObserver new];
         hostObserver.params = [AgoraAudioParam new];
@@ -133,7 +133,7 @@ int main(void) {
         agora.agoraAudioFrameDelegate = hostObserver;
         [agora joinChannelByToken:@"" channelId:@"mock" info:@"" uid:1 joinSuccess:nil];
         RunMainQueue();
-        NSCAssert(fabs(agora.pitch - 1.23) < 0.0001, @"Agora did not apply the Nữ pitch on join");
+        NSCAssert(fabs(agora.pitch - 0.92) < 0.0001, @"Agora did not apply the Nam pitch on join");
         NSCAssert([LMActiveVoiceRoute() isEqualToString:@"Agora"], @"Agora route was not tracked");
         id<MockAudioObserver> proxy = agora.agoraAudioFrameDelegate;
         AgoraAudioParam *params = [proxy getRecordAudioParams];
@@ -146,6 +146,8 @@ int main(void) {
         [agora muteLocalAudioStream:NO];
         RunMainQueue();
         NSCAssert(agora.pitchChanges == changes + 4, @"Agora did not reapply on role and mic state changes");
+        LMSelectVoice(LMVoiceFemale);
+        NSCAssert(agora.pitch == 1.0, @"Agora did not disable native pitch before the local Nữ processor");
         LMSelectVoice(LMVoiceDistortion);
         NSCAssert(agora.pitch == 1.0 && LMVoiceDistortionAvailable() && !LMVoiceDistortionActive(),
                   @"Agora did not prepare Phá while waiting for mic frames");
@@ -184,6 +186,11 @@ int main(void) {
         frame.bytesPerSample = 2;
         frame.samplesPerSec = 48000;
         id<MockAudioObserver> agoraObserver = agora.agoraAudioFrameDelegate;
+        LMSelectVoice(LMVoiceFemale);
+        [agoraObserver onRecordAudioFrame:frame];
+        NSCAssert(memcmp(agoraPCM, original, sizeof original), @"Agora did not write locally processed Nữ PCM");
+        memcpy(agoraPCM, original, sizeof original);
+        LMSelectVoice(LMVoiceDistortion);
         [agoraObserver onRecordAudioFrame:frame];
         NSCAssert(!memcmp(agoraPCM, expected, sizeof expected), @"Agora did not apply Phá to the mic frame");
         [agora leaveChannel:nil];
@@ -191,11 +198,11 @@ int main(void) {
 
         TRTCCloud *trtc = [TRTCCloud new];
         trtc.manager = [MockTRTCEffectManager new];
-        LMSelectVoice(2);
+        LMSelectVoice(LMVoiceMale);
         [trtc startLocalAudio:1];
         RunMainQueue();
         NSCAssert(trtc.formatAttempts == 2, @"TRTC did not retry the writable format after starting capture");
-        NSCAssert(trtc.manager.voiceChangerType == 2, @"TRTC did not select its SDK girl preset");
+        NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not select its SDK man preset");
         NSCAssert([LMActiveVoiceRoute() isEqualToString:@"Tencent TRTC"], @"TRTC route was not tracked");
         LMSelectVoice(1);
         NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not update to the SDK man preset");
@@ -211,6 +218,12 @@ int main(void) {
         trtcFrame.sampleRate = 48000;
         trtcFrame.channels = 1;
         id<MockAudioObserver> trtcObserver = trtc.audioFrameDelegate;
+        LMSelectVoice(LMVoiceFemale);
+        NSCAssert(trtc.manager.voiceChangerType == 0, @"TRTC did not disable its native preset for the local Nữ processor");
+        [trtcObserver onLocalProcessedAudioFrame:trtcFrame];
+        NSCAssert(![trtcFrame.data isEqualToData:dry], @"TRTC did not write locally processed Nữ PCM");
+        trtcFrame.data = dry;
+        LMSelectVoice(LMVoiceDistortion);
         [trtcObserver onLocalProcessedAudioFrame:trtcFrame];
         NSCAssert([trtcFrame.data isEqualToData:[NSData dataWithBytes:expected length:sizeof expected]],
                   @"TRTC did not apply Phá to the mic frame");

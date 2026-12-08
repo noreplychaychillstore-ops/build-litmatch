@@ -1,5 +1,6 @@
 #import "VoiceRoutes.h"
 #include "VoicePCM.h"
+#include "VoiceLive.h"
 #import <objc/runtime.h>
 #import <os/lock.h>
 #include <stdatomic.h>
@@ -202,6 +203,7 @@ NSData *LMEndVoiceCheck(void) {
 
 @interface LMAgoraObserver : NSObject
 @property(nonatomic, strong) id<LMAgoraParams> params;
+@property(nonatomic, readonly) LMFemaleVoice *femaleVoice;
 @property(nonatomic, weak) id<LMAgoraFrameDelegate> upstream;
 @property(atomic) BOOL usesSDKPitch;
 @property(atomic) BOOL muted;
@@ -222,10 +224,12 @@ NSData *LMEndVoiceCheck(void) {
     [params setMode:LMAgoraReadWrite];
     [params setSamplesPerCall:480];
     self.params = params;
+    _femaleVoice = LMCreateFemaleVoice();
     self.upstream = upstream;
     self.forwardsRecordFrames = YES;
     return self;
 }
+- (void)dealloc { LMDestroyFemaleVoice(_femaleVoice); }
 - (BOOL)respondsToSelector:(SEL)selector {
     return [super respondsToSelector:selector] || [self.upstream respondsToSelector:selector];
 }
@@ -266,7 +270,12 @@ NSData *LMEndVoiceCheck(void) {
     if (os_unfair_lock_trylock(&dspLock)) {
         int mode = atomic_load(&voiceMode);
         if (mode != LMVoiceDistortion && self.usesSDKPitch) mode = LMVoiceOriginal;
-        LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, mode);
+        if (mode != LMVoiceFemale) LMResetFemaleVoice(self.femaleVoice);
+        if (mode == LMVoiceFemale && LMProcessFemaleVoice(self.femaleVoice, pcm, (size_t)frames, (int)rate, (int)channels)) {
+            agoraDSP.mode = LMVoiceOriginal;
+        } else {
+            LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, mode);
+        }
         distorted = mode == LMVoiceDistortion;
         os_unfair_lock_unlock(&dspLock);
     }
@@ -277,6 +286,7 @@ NSData *LMEndVoiceCheck(void) {
 
 @interface LMTRTCObserver : NSObject
 @property(nonatomic, weak) id<LMTRTCFrameDelegate> upstream;
+@property(nonatomic, readonly) LMFemaleVoice *femaleVoice;
 @property(atomic) int softwareMode;
 @property(atomic) BOOL supportsProcessing;
 @property(atomic) BOOL muted;
@@ -284,6 +294,11 @@ NSData *LMEndVoiceCheck(void) {
 @end
 
 @implementation LMTRTCObserver
+- (instancetype)init {
+    if ((self = [super init])) _femaleVoice = LMCreateFemaleVoice();
+    return self;
+}
+- (void)dealloc { LMDestroyFemaleVoice(_femaleVoice); }
 - (BOOL)respondsToSelector:(SEL)selector {
     return [super respondsToSelector:selector] || [self.upstream respondsToSelector:selector];
 }
@@ -303,11 +318,16 @@ NSData *LMEndVoiceCheck(void) {
     BOOL distorted = NO;
     if (self.supportsProcessing && os_unfair_lock_trylock(&trtcDSPLock)) {
         int mode = self.softwareMode;
+        if (mode != LMVoiceFemale) LMResetFemaleVoice(self.femaleVoice);
         if (mode != LMVoiceOriginal) {
             NSMutableData *adjusted = [data mutableCopy];
             int16_t *pcm = adjusted.mutableBytes;
             if (pcm) {
-                LMProcessVoice(&trtcDSP, pcm, data.length / stride, (int)rate, channels, mode);
+                if (mode == LMVoiceFemale && LMProcessFemaleVoice(self.femaleVoice, pcm, data.length / stride, (int)rate, channels)) {
+                    trtcDSP.mode = LMVoiceOriginal;
+                } else {
+                    LMProcessVoice(&trtcDSP, pcm, data.length / stride, (int)rate, channels, mode);
+                }
                 [frame setData:adjusted];
                 data = adjusted;
                 distorted = mode == LMVoiceDistortion;
@@ -357,8 +377,10 @@ static void AttachAgora(id<LMAgoraEngine> engine) {
     }
 }
 
-static void ResetAgora(void) {
+static void ResetAgora(id engine) {
     os_unfair_lock_lock(&dspLock);
+    LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
+    LMResetFemaleVoice(observer.femaleVoice);
     memset(&agoraDSP, 0, sizeof agoraDSP);
     os_unfair_lock_unlock(&dspLock);
     atomic_store(&lastFrame[LMAgoraRoute], 0);
@@ -370,7 +392,8 @@ static void ApplyAgora(void) {
     if (!engine) return;
     LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
     int mode = atomic_load(&voiceMode);
-    if (mode == LMVoiceDistortion) mode = LMVoiceOriginal;
+    BOOL softwareFemale = mode == LMVoiceFemale && observer.femaleVoice && [engine agoraAudioFrameDelegate] == observer;
+    if (mode == LMVoiceDistortion || softwareFemale) mode = LMVoiceOriginal;
     if ((!mode && agoraPitchOwner != engine) ||
         !FindMethod(object_getClass(engine), @selector(setLocalVoicePitch:), "i24@0:8d16")) {
         observer.usesSDKPitch = NO;
@@ -406,8 +429,9 @@ static void ApplyTRTC(void) {
 
     LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
     int mode = atomic_load(&voiceMode);
-    observer.softwareMode = (!target || mode == LMVoiceDistortion) ? mode : LMVoiceOriginal;
-    if (mode == LMVoiceDistortion) mode = LMVoiceOriginal;
+    BOOL softwareFemale = mode == LMVoiceFemale && observer.supportsProcessing && observer.femaleVoice;
+    observer.softwareMode = (!target || mode == LMVoiceDistortion || softwareFemale) ? mode : LMVoiceOriginal;
+    if (mode == LMVoiceDistortion || softwareFemale) mode = LMVoiceOriginal;
     if (target && (mode || trtcEffectOwner == target)) {
         static const NSInteger modes[] = {0, 3, 2}; // TXVoiceChangeType: off, uncle, girl.
         [target setVoiceChangerType:modes[mode]];
@@ -448,11 +472,28 @@ static void AttachTRTC(id<LMTRTCCloud> cloud) {
 
 void LMSelectVoice(NSUInteger voice) {
     if (voice > LMVoiceDistortion) return;
-    if (atomic_exchange(&voiceMode, (int)voice) != (int)voice) {
+    int previous = atomic_exchange(&voiceMode, (int)voice);
+    if (previous != (int)voice) {
         atomic_store(&lastDistortedFrame[LMAgoraRoute], 0);
         atomic_store(&lastDistortedFrame[LMTRTCRoute], 0);
+        if (previous == LMVoiceFemale || voice == LMVoiceFemale) {
+            id<LMAgoraEngine> engine = activeAgora;
+            id<LMTRTCCloud> cloud = activeTRTC;
+            if (engine) {
+                LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
+                os_unfair_lock_lock(&dspLock);
+                LMResetFemaleVoice(observer.femaleVoice);
+                os_unfair_lock_unlock(&dspLock);
+            }
+            if (cloud) {
+                LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+                os_unfair_lock_lock(&trtcDSPLock);
+                LMResetFemaleVoice(observer.femaleVoice);
+                os_unfair_lock_unlock(&trtcDSPLock);
+            }
+        }
     }
-    if (voice == LMVoiceDistortion) {
+    if (voice == LMVoiceDistortion || voice == LMVoiceFemale) {
         AttachAgora(activeAgora);
         if (activeTRTCMic) AttachTRTC(activeTRTC);
     }
@@ -475,7 +516,7 @@ static void InstallAgora(void) {
         IMP original = method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id options, id complete) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
                 engine, join, token, channel, info, uid, options, complete);
@@ -487,7 +528,7 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(legacyMethod);
         method_setImplementation(legacyMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id complete) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, legacy, token, channel, info, uid, complete);
@@ -499,7 +540,7 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(optionsMethod);
         method_setImplementation(optionsMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id options) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, optionsOnly, token, channel, info, uid, options);
@@ -564,7 +605,7 @@ static void InstallAgora(void) {
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id complete) {
             int result = ((int (*)(id, SEL, id))prior)(engine, leave, complete);
             if (result == 0) {
-                ResetAgora();
+                ResetAgora(engine);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (activeAgora == engine) activeAgora = nil;
                     if (agoraPitchOwner == engine && [(id<LMAgoraEngine>)engine setLocalVoicePitch:1.0] == 0) {
@@ -674,6 +715,7 @@ static void InstallTRTC(void) {
                     trtcEffectOwner = nil;
                     activeTRTC = nil;
                     os_unfair_lock_lock(&trtcDSPLock);
+                    LMResetFemaleVoice(observer.femaleVoice);
                     memset(&trtcDSP, 0, sizeof trtcDSP);
                     os_unfair_lock_unlock(&trtcDSPLock);
                     atomic_store(&lastFrame[LMTRTCRoute], 0);
