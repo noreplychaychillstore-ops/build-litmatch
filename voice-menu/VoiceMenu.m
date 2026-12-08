@@ -7,6 +7,9 @@
 #import "VoiceRoutes.h"
 #include "VoicePreview.h"
 #include "ThreeFingerTap.h"
+#if LM_OPENVOICE_ASSETS
+#import "VoiceNeural.h"
+#endif
 
 @interface VoiceMenu : NSObject <AVAudioRecorderDelegate, AVAudioPlayerDelegate>
 @property(nonatomic, weak) UIView *overlay;
@@ -55,6 +58,17 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
         frameCapacity:(AVAudioFrameCount)frames];
     if (!buffer || ![file readIntoBuffer:buffer error:NULL] || !buffer.int16ChannelData) return nil;
     int16_t *samples = buffer.int16ChannelData[0];
+#if LM_OPENVOICE_ASSETS
+    if (voice == 2) {
+        NSError *error = nil;
+        NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
+        if (!audio) {
+            if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
+            return nil;
+        }
+        return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
+    }
+#endif
     if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;
     return LMVoiceCheckWAV(samples, buffer.frameLength, rate);
 }
@@ -603,6 +617,16 @@ static BOOL IsBanner(UIView *view) {
         return;
     }
     if (self.requestingMicrophone || self.pendingPreview) return;
+#if LM_OPENVOICE_ASSETS
+    if (self.selectedVoice == 2 && !LMActiveVoiceRoute()) {
+        if (@available(iOS 16.0, *)) {
+            // The bundled Core ML model can load on this OS.
+        } else {
+            [self refresh:@"Giọng Nữ trong Check Voice yêu cầu iOS 16 trở lên."];
+            return;
+        }
+    }
+#endif
     [self stopPlayback];
     if (!LMActiveVoiceRoute()) {
         NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
