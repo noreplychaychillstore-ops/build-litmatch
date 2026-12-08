@@ -116,6 +116,23 @@ def export_preview_models(voice, outputs):
             model.save(str(outputs / f"{name}.mlpackage"))
 
 
+def export_profile(voice, reference, output):
+    from math import gcd
+
+    import soundfile as sf
+    from scipy.signal import resample_poly
+    from openvoice.mel_processing import spectrogram_torch
+
+    audio, rate = sf.read(reference, dtype="float32", always_2d=True)
+    factor = gcd(rate, 22050)
+    mono = resample_poly(audio.mean(axis=1), 22050 // factor, rate // factor)
+    with torch.inference_mode():
+        spectrum = spectrogram_torch(torch.from_numpy(mono)[None, :], 1024, 22050, 256, 1024, center=False)
+        profile = voice.ref_enc(spectrum[:, :, :430].transpose(1, 2)).numpy().astype("<f4")
+    assert profile.shape == (1, 256) and np.isfinite(profile).all()
+    output.write_bytes(profile.tobytes())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -124,10 +141,14 @@ def main():
     parser.add_argument("--frames", type=int, choices=(33, 48), default=48)
     parser.add_argument("--trace-only", action="store_true")
     parser.add_argument("--preview-models", action="store_true")
+    parser.add_argument("--reference-profile", type=Path)
     args = parser.parse_args()
 
     torch.set_num_threads(3)
     voice = load_model(args.source, args.weights)
+    if args.reference_profile:
+        export_profile(voice, args.reference_profile, args.output)
+        return
     if args.preview_models:
         export_preview_models(voice, args.output)
         return
