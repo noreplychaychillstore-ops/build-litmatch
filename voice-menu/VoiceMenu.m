@@ -35,19 +35,47 @@ static UIColor *Accent(void) {
     return [UIColor colorWithRed:0.23 green:0.91 blue:0.96 alpha:1];
 }
 
-@interface LMRGBStrip : UIView
+@interface LMRGBCredit : UIView
+- (instancetype)initWithText:(NSString *)text;
 @end
 
-@implementation LMRGBStrip
+@implementation LMRGBCredit
 + (Class)layerClass {
     return CAGradientLayer.class;
+}
+
+- (instancetype)initWithText:(NSString *)text {
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        UILabel *glyphs = [UILabel new];
+        glyphs.text = text;
+        glyphs.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+        glyphs.textColor = UIColor.whiteColor;
+        glyphs.backgroundColor = UIColor.clearColor;
+        glyphs.opaque = NO;
+        glyphs.adjustsFontSizeToFitWidth = YES;
+        glyphs.minimumScaleFactor = 0.75;
+        self.maskView = glyphs;
+        self.isAccessibilityElement = YES;
+        self.accessibilityLabel = text;
+        self.accessibilityTraits = UIAccessibilityTraitStaticText;
+    }
+    return self;
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(UIViewNoIntrinsicMetric, self.maskView.intrinsicContentSize.height);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.maskView.frame = self.bounds;
 }
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     CAGradientLayer *gradient = (CAGradientLayer *)self.layer;
     [gradient removeAnimationForKey:@"rgb"];
-    gradient.cornerRadius = 1.5;
     gradient.startPoint = CGPointMake(0, 0.5);
     gradient.endPoint = CGPointMake(1, 0.5);
     NSArray<UIColor *> *palette = @[
@@ -370,21 +398,14 @@ static BOOL IsBanner(UIView *view) {
         [close.heightAnchor constraintEqualToConstant:44],
         [close.widthAnchor constraintEqualToConstant:44]
     ]];
-    UILabel *credit = [UILabel new];
-    credit.text = @"Developer Mphong...Tele : @xinkiu";
-    credit.textColor = UIColor.whiteColor;
-    credit.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
-    credit.adjustsFontSizeToFitWidth = YES;
-    credit.minimumScaleFactor = 0.75;
-    LMRGBStrip *strip = [LMRGBStrip new];
-    [strip.heightAnchor constraintEqualToConstant:3].active = YES;
     UILabel *title = [UILabel new];
     title.text = @"30x10th Fake giọng Litmatch";
     title.numberOfLines = 0;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:20];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
-    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[credit, strip, title]];
+    LMRGBCredit *credit = [[LMRGBCredit alloc] initWithText:@"Developer Mphong...Tele : @xinkiu"];
+    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[title, credit]];
     heading.axis = UILayoutConstraintAxisVertical;
     heading.spacing = 6;
     heading.translatesAutoresizingMaskIntoConstraints = NO;
