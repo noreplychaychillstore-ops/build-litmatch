@@ -54,22 +54,44 @@ static void InstallAgoraHook(void) {
 }
 
 @interface VoiceMenu : NSObject
+@property(nonatomic, weak) UIView *overlay;
+@property(nonatomic, weak) UILabel *status;
+@property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
 - (void)show:(UIButton *)sender;
+- (void)attachWindow:(UIWindow *)window;
 @end
+
+static UIColor *Accent(void) {
+    return [UIColor colorWithRed:0.79 green:0.74 blue:1 alpha:1];
+}
+
+static id CurrentEngine(void) {
+    @synchronized (NSObject.class) {
+        return activeEngine;
+    }
+}
 
 @implementation VoiceMenu
 - (void)attach:(NSNotification *)notification {
+    if ([notification.object isKindOfClass:UIWindow.class]) [self attachWindow:notification.object];
+}
+
+- (void)attachWindow:(UIWindow *)window {
     InstallAgoraHook();
-    UIWindow *window = notification.object;
-    if (![window isKindOfClass:UIWindow.class] || window.windowLevel != UIWindowLevelNormal ||
-        [window viewWithTag:0x564F4943]) return;
+    if (window.windowLevel != UIWindowLevelNormal) return;
+    UIView *existing = [window viewWithTag:0x564F4943];
+    if (existing) {
+        if (self.overlay.superview != window) [window bringSubviewToFront:existing];
+        return;
+    }
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = 0x564F4943;
     [button setTitle:@"Giọng" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.backgroundColor = UIColor.systemIndigoColor;
-    button.layer.cornerRadius = 18;
+    button.backgroundColor = [UIColor colorWithRed:0.32 green:0.22 blue:0.64 alpha:1];
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    button.layer.cornerRadius = 20;
     button.translatesAutoresizingMaskIntoConstraints = NO;
     [button addTarget:self action:@selector(show:) forControlEvents:UIControlEventTouchUpInside];
     [window addSubview:button];
@@ -78,40 +100,119 @@ static void InstallAgoraHook(void) {
         [button.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
         [button.topAnchor constraintEqualToAnchor:safe.topAnchor constant:52],
         [button.widthAnchor constraintEqualToConstant:64],
-        [button.heightAnchor constraintEqualToConstant:36]
+        [button.heightAnchor constraintEqualToConstant:44]
     ]];
 }
 
 - (void)show:(UIButton *)sender {
-    UIViewController *top = sender.window.rootViewController;
-    while (top.presentedViewController) top = top.presentedViewController;
-    id engine;
-    @synchronized (NSObject.class) {
-        engine = activeEngine;
-    }
+    UIWindow *window = sender.window;
+    if (!window) return;
+    [self.overlay removeFromSuperview];
+    UIView *overlay = [[UIView alloc] initWithFrame:window.bounds];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.accessibilityViewIsModal = YES;
+    [window addSubview:overlay];
+    self.overlay = overlay;
+
+    UIButton *backdrop = [[UIButton alloc] initWithFrame:overlay.bounds];
+    backdrop.autoresizingMask = overlay.autoresizingMask;
+    backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+    backdrop.isAccessibilityElement = NO;
+    [backdrop addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [overlay addSubview:backdrop];
+
+    UIStackView *card = [UIStackView new];
+    card.axis = UILayoutConstraintAxisVertical;
+    card.spacing = 14;
+    card.layoutMargins = UIEdgeInsetsMake(18, 18, 18, 18);
+    card.layoutMarginsRelativeArrangement = YES;
+    card.backgroundColor = [UIColor colorWithRed:0.11 green:0.09 blue:0.18 alpha:1];
+    card.layer.cornerRadius = 24;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = [Accent() colorWithAlphaComponent:0.22].CGColor;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:card];
+    UILayoutGuide *safe = overlay.safeAreaLayoutGuide;
+    NSLayoutConstraint *wide = [card.widthAnchor constraintEqualToConstant:352];
+    wide.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        wide, [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24]
+    ]];
+
+    UILabel *title = [UILabel new];
+    title.text = @"Đổi giọng";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont boldSystemFontOfSize:24];
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+    [card addArrangedSubview:title];
+    UILabel *status = [UILabel new];
+    status.textColor = Accent();
+    status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    status.numberOfLines = 0;
+    self.status = status;
+    [card addArrangedSubview:status];
+
+    UIStackView *row = [UIStackView new];
+    row.spacing = 8;
+    row.distribution = UIStackViewDistributionFillEqually;
+    [card addArrangedSubview:row];
+    NSMutableArray<UIButton *> *choices = [NSMutableArray array];
     NSArray<NSString *> *labels = @[@"Gốc", @"Nam", @"Nữ"];
-    NSString *detail = engine ? [@"Preset Agora đang chọn: " stringByAppendingString:labels[selected]]
-                              : @"Chưa bắt được engine Agora. Mở lại ứng dụng và vào cuộc gọi Agora.";
-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Đổi giọng"
-        message:detail preferredStyle:UIAlertControllerStyleAlert];
-    if (engine) {
-        [labels enumerateObjectsUsingBlock:^(NSString *label, NSUInteger index, BOOL *stop) {
-            [menu addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                NSString *error = SetEffect(engine, effects[index]);
-                if (!error) {
-                    selected = index;
-                    [sender setTitle:label forState:UIControlStateNormal];
-                } else {
-                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Lỗi chỉnh giọng"
-                        message:error preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-                    [top presentViewController:alert animated:YES completion:nil];
-                }
-            }]];
-        }];
+    NSArray<NSString *> *icons = @[@"waveform", @"waveform.path", @"sparkles"];
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
+        config.title = labels[i];
+        config.image = [UIImage systemImageNamed:icons[i]];
+        config.imagePlacement = NSDirectionalRectEdgeTop;
+        config.imagePadding = 7;
+        config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+        UIButton *choice = [UIButton buttonWithConfiguration:config primaryAction:nil];
+        choice.tag = i;
+        [choice.heightAnchor constraintEqualToConstant:70].active = YES;
+        [choice addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
+        [row addArrangedSubview:choice];
+        [choices addObject:choice];
     }
-    [menu addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
-    [top presentViewController:menu animated:YES completion:nil];
+    self.choices = choices;
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"Đóng" forState:UIControlStateNormal];
+    [close setTitleColor:Accent() forState:UIControlStateNormal];
+    [close.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [card addArrangedSubview:close];
+    [self refresh:nil];
+}
+
+- (void)refresh:(NSString *)message {
+    self.status.text = message ?: (CurrentEngine() ? @"Agora đã sẵn sàng" : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
+    for (UIButton *choice in self.choices) {
+        BOOL active = (NSUInteger)choice.tag == selected;
+        UIButtonConfiguration *config = choice.configuration;
+        config.baseBackgroundColor = active ? Accent() : [UIColor colorWithWhite:1 alpha:0.12];
+        config.baseForegroundColor = active ? [UIColor colorWithWhite:0.12 alpha:1] : UIColor.whiteColor;
+        choice.configuration = config;
+        choice.accessibilityTraits = active ? UIAccessibilityTraitButton | UIAccessibilityTraitSelected : UIAccessibilityTraitButton;
+    }
+}
+
+- (void)choose:(UIButton *)choice {
+    id engine = CurrentEngine();
+    if (!engine) {
+        [self refresh:nil];
+        return;
+    }
+    NSUInteger index = (NSUInteger)choice.tag;
+    if (index >= sizeof effects / sizeof effects[0]) return;
+    NSString *error = SetEffect(engine, effects[index]);
+    if (!error) selected = index;
+    [self refresh:error];
+}
+
+- (void)close {
+    [self.overlay removeFromSuperview];
+    self.choices = nil;
 }
 @end
 
@@ -120,7 +221,14 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
         InstallAgoraHook();
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
-        [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(attach:)
-            name:UIWindowDidBecomeKeyNotification object:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(attach:)
+                name:UIWindowDidBecomeKeyNotification object:nil];
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                for (UIWindow *window in ((UIWindowScene *)scene).windows)
+                    if (window.isKeyWindow) [menu attachWindow:window];
+            }
+        });
     }
 }
