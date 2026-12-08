@@ -68,6 +68,9 @@ static void InstallAgoraHook(void) {
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UILabel *status;
 @property(nonatomic, weak) UIStackView *checkPanel;
+@property(nonatomic, weak) UIStackView *adPanel;
+@property(nonatomic, strong) NSTimer *bannerTimer;
+@property(nonatomic, strong) NSHashTable<UIView *> *hiddenBanners;
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
 @property(nonatomic, copy) NSString *recordPath;
@@ -92,7 +95,68 @@ static id CurrentEngine(void) {
     }
 }
 
+static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
+
+static BOOL IsBanner(UIView *view) {
+    static NSSet<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [NSSet setWithArray:@[@"GADBannerView", @"GAMBannerView", @"MAAdView",
+            @"IMBanner", @"VungleBannerView", @"MolocoSDK.MolocoBannerAdView",
+            @"_TtC9MolocoSDK18MolocoBannerAdView"]];
+    });
+    for (Class cls = object_getClass(view); cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
+        if ([names containsObject:NSStringFromClass(cls)]) return YES;
+    }
+    return NO;
+}
+
 @implementation VoiceMenu
+- (void)hideBannersInView:(UIView *)view {
+    if (IsBanner(view)) {
+        if (!view.hidden) {
+            [self.hiddenBanners addObject:view];
+            view.hidden = YES;
+        }
+        return;
+    }
+    for (UIView *child in view.subviews) [self hideBannersInView:child];
+}
+
+- (void)scanBanners {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] ||
+            scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.windowLevel == UIWindowLevelNormal)
+                [self hideBannersInView:window.rootViewController.viewIfLoaded];
+        }
+    }
+}
+
+- (void)applyBannerSetting {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
+        if (!self.hiddenBanners) self.hiddenBanners = [NSHashTable weakObjectsHashTable];
+        if (!self.bannerTimer) {
+            __weak VoiceMenu *weakSelf = self;
+            self.bannerTimer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+                [weakSelf scanBanners];
+            }];
+        }
+        [self scanBanners];
+    } else {
+        [self.bannerTimer invalidate];
+        self.bannerTimer = nil;
+        for (UIView *view in self.hiddenBanners) view.hidden = NO;
+        [self.hiddenBanners removeAllObjects];
+    }
+}
+
+- (void)toggleBanners:(UISwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:BannerSetting];
+    [self applyBannerSetting];
+}
+
 - (void)attach:(NSNotification *)notification {
     if ([notification.object isKindOfClass:UIWindow.class]) [self attachWindow:notification.object];
 }
@@ -195,7 +259,7 @@ static id CurrentEngine(void) {
     title.font = [UIFont boldSystemFontOfSize:24];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
     [card addArrangedSubview:title];
-    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Check Voice"]];
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Check Voice", @"Quảng cáo"]];
     tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     tabs.selectedSegmentIndex = 0;
     [tabs addTarget:self action:@selector(changeTab:) forControlEvents:UIControlEventValueChanged];
@@ -222,6 +286,28 @@ static id CurrentEngine(void) {
     check.hidden = YES;
     self.checkPanel = check;
     [card addArrangedSubview:check];
+    UILabel *bannerLabel = [UILabel new];
+    bannerLabel.text = @"Ẩn banner";
+    bannerLabel.textColor = UIColor.whiteColor;
+    UISwitch *bannerSwitch = [UISwitch new];
+    bannerSwitch.onTintColor = Accent();
+    bannerSwitch.accessibilityLabel = bannerLabel.text;
+    bannerSwitch.on = [NSUserDefaults.standardUserDefaults boolForKey:BannerSetting];
+    [bannerSwitch addTarget:self action:@selector(toggleBanners:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *bannerRow = [[UIStackView alloc] initWithArrangedSubviews:@[bannerLabel, bannerSwitch]];
+    bannerRow.alignment = UIStackViewAlignmentCenter;
+    bannerRow.spacing = 12;
+    UILabel *bannerHint = [UILabel new];
+    bannerHint.text = @"Ẩn các banner nhận diện được. Quảng cáo toàn màn hình vẫn có thể xuất hiện.";
+    bannerHint.textColor = Accent();
+    bannerHint.font = [UIFont systemFontOfSize:13];
+    bannerHint.numberOfLines = 0;
+    UIStackView *adPanel = [[UIStackView alloc] initWithArrangedSubviews:@[bannerRow, bannerHint]];
+    adPanel.axis = UILayoutConstraintAxisVertical;
+    adPanel.spacing = 8;
+    adPanel.hidden = YES;
+    self.adPanel = adPanel;
+    [card addArrangedSubview:adPanel];
     UILabel *status = [UILabel new];
     status.textColor = Accent();
     status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
@@ -256,12 +342,13 @@ static id CurrentEngine(void) {
 }
 
 - (void)changeTab:(UISegmentedControl *)sender {
-    if (sender.selectedSegmentIndex == 0) {
+    if (sender.selectedSegmentIndex != 1) {
         [self stopRecording];
         [self.player stop];
     }
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
-    self.checkPanel.hidden = !self.presetRows.hidden;
+    self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
+    self.adPanel.hidden = sender.selectedSegmentIndex != 2;
     [self refresh:nil];
 }
 
@@ -380,7 +467,7 @@ static id CurrentEngine(void) {
 
 - (void)refresh:(NSString *)message {
     self.status.text = message ?: (CurrentEngine() ? nil : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
-    self.status.hidden = self.status.text.length == 0;
+    self.status.hidden = self.status.text.length == 0 || (self.adPanel && !self.adPanel.hidden);
     [self.recordButton setTitle:self.recordingEngine ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
     self.playButton.enabled = self.recordingReady && self.recordingEngine == nil;
     for (UIButton *choice in self.choices) {
@@ -425,6 +512,7 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [menu applyBannerSetting];
             [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(attach:)
                 name:UIWindowDidBecomeKeyNotification object:nil];
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
