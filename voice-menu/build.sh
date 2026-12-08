@@ -4,7 +4,11 @@ cd "$(dirname "$0")"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 case "${1:-menu}" in
   menu) set -- Menu.m; output=LitmatchMenu.dylib ;;
-  voice) set -- VoiceMenu.m VoiceRoutes.m VoicePCM.c; output=VoiceMenu.dylib ;;
+  voice)
+    # Vendored Signalsmith Stretch 1.4.0 and Signalsmith Linear 0.6.4 (MIT).
+    set -- VoiceMenu.m VoiceRoutes.m VoicePCM.c VoicePreview.cpp \
+      -O2 -Ithird_party -Ithird_party/signalsmith-stretch -lc++
+    output=VoiceMenu.dylib ;;
   *) echo "Usage: sh build.sh [menu|voice]" >&2; exit 2 ;;
 esac
 xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" \

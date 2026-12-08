@@ -5,7 +5,7 @@
 #include <math.h>
 #import <string.h>
 #import "VoiceRoutes.h"
-#include "VoicePCM.h"
+#include "VoicePreview.h"
 #include "ThreeFingerTap.h"
 
 @interface VoiceMenu : NSObject <AVAudioRecorderDelegate, AVAudioPlayerDelegate>
@@ -20,6 +20,7 @@
 @property(nonatomic) BOOL localVoiceCheck;
 @property(nonatomic) BOOL recording;
 @property(nonatomic) BOOL requestingMicrophone;
+@property(nonatomic, strong) NSURL *pendingPreview;
 @property(nonatomic) NSUInteger selectedVoice;
 @property(nonatomic, strong) AVAudioRecorder *recorder;
 @property(nonatomic, strong) AVAudioPlayer *player;
@@ -54,8 +55,7 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
         frameCapacity:(AVAudioFrameCount)frames];
     if (!buffer || ![file readIntoBuffer:buffer error:NULL] || !buffer.int16ChannelData) return nil;
     int16_t *samples = buffer.int16ChannelData[0];
-    LMVoiceDSP preview = {0};
-    LMProcessVoice(&preview, samples, buffer.frameLength, rate, 1, (int)voice);
+    if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;
     return LMVoiceCheckWAV(samples, buffer.frameLength, rate);
 }
 
@@ -602,7 +602,7 @@ static BOOL IsBanner(UIView *view) {
         [self stopRecording];
         return;
     }
-    if (self.requestingMicrophone) return;
+    if (self.requestingMicrophone || self.pendingPreview) return;
     [self stopPlayback];
     if (!LMActiveVoiceRoute()) {
         NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
@@ -662,10 +662,27 @@ static BOOL IsBanner(UIView *view) {
     self.recording = NO;
     recorder.delegate = nil;
     [recorder stop];
-    self.voiceCheck = success ? ReadMicPreview(recorder.url, self.selectedVoice) : nil;
-    [NSFileManager.defaultManager removeItemAtURL:recorder.url error:NULL];
-    [self finishVoiceCheck:success ? @"Bản thu trống. Bấm Thu thử và nói vài giây."
-                                   : @"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
+    NSURL *url = recorder.url;
+    if (!success) {
+        [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+        [self finishVoiceCheck:@"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
+        return;
+    }
+    NSUInteger voice = self.selectedVoice;
+    self.pendingPreview = url;
+    [self refresh:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *audio = ReadMicPreview(url, voice);
+            [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.pendingPreview != url) return;
+                self.pendingPreview = nil;
+                self.voiceCheck = audio;
+                [self finishVoiceCheck:@"Không xử lý được bản thu. Bấm Thu thử để thử lại."];
+            });
+        }
+    });
 }
 
 - (void)audioRecorderDidFinishRecording:(AVAudioRecorder *)recorder successfully:(BOOL)success {
@@ -689,7 +706,7 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)playRecording {
-    if (!self.voiceCheck || self.recording || self.requestingMicrophone) return;
+    if (!self.voiceCheck || self.recording || self.requestingMicrophone || self.pendingPreview) return;
     [self.player stop];
     if (self.localVoiceCheck && !LMActiveVoiceRoute() && ![self preparePreviewSession]) {
         [self refresh:@"Không mở được âm thanh. Bấm Nghe lại để thử lại."];
@@ -728,6 +745,10 @@ static BOOL IsBanner(UIView *view) {
     if ([notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] != AVAudioSessionInterruptionTypeBegan) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.recorder) [self finishLocalRecording:self.recorder successfully:NO];
+        if (self.pendingPreview) {
+            self.pendingPreview = nil;
+            [self finishVoiceCheck:@"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
+        }
         if (self.player) [self stopPlayback];
     });
 }
@@ -750,12 +771,13 @@ static BOOL IsBanner(UIView *view) {
 - (void)refresh:(NSString *)message {
     self.status.text = message;
     self.status.hidden = self.status.text.length == 0;
-    self.recordButton.enabled = !self.requestingMicrophone;
+    BOOL pending = self.requestingMicrophone || self.pendingPreview;
+    self.recordButton.enabled = !pending;
     UIButtonConfiguration *recordStyle = self.recordButton.configuration;
-    recordStyle.title = self.recording ? @"Dừng thu" : @"Thu thử";
+    recordStyle.title = self.recording ? @"Dừng thu" : self.pendingPreview ? @"Đang xử lý" : @"Thu thử";
     recordStyle.image = [UIImage systemImageNamed:self.recording ? @"stop.fill" : @"mic.fill"];
     self.recordButton.configuration = recordStyle;
-    self.playButton.enabled = self.voiceCheck != nil && !self.recording && !self.requestingMicrophone;
+    self.playButton.enabled = self.voiceCheck != nil && !self.recording && !pending;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == self.selectedVoice;
         UIButtonConfiguration *config = choice.configuration;
@@ -778,6 +800,7 @@ static BOOL IsBanner(UIView *view) {
 - (void)close {
     self.checkPanel.hidden = YES;
     [self stopRecording];
+    self.pendingPreview = nil;
     [self stopPlayback];
     self.voiceCheck = nil;
     [self.overlay removeFromSuperview];
