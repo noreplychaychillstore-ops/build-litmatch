@@ -1,6 +1,4 @@
 #import "VoiceNeural.h"
-#include "VoiceClarity.h"
-#include "VoiceNeuralAudio.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreML/CoreML.h>
@@ -18,7 +16,8 @@
 
 namespace {
 
-using namespace lm::voice;
+constexpr int FFTSize = 1024, Hop = 256, Bins = FFTSize / 2 + 1;
+constexpr int InputFrames = 220, EmbeddingFrames = 430, Overlap = 10 * Hop;
 constexpr int EmbeddingSize = 256, LatentChannels = 192;
 
 NSString *const ConvertName = @"OpenVoiceConvert";
@@ -134,15 +133,13 @@ bool Resample(const int16_t *input, size_t frames, int inputRate, std::vector<fl
     const float *pcm = resampled.floatChannelData[0];
     size_t expected = size_t(std::ceil(double(frames) * LMNeuralVoiceRate / inputRate));
     samples.assign(pcm, pcm + std::min(expected, size_t(resampled.frameLength)));
-    samples.resize(expected);
     return true;
 }
 
 std::vector<float> Spectrogram(const std::vector<float> &pcm) {
-    const int sampleCount = int(pcm.size());
-    const int frames = (sampleCount + Hop - 1) / Hop;
+    const int frames = int(pcm.size()) / Hop;
     const int padding = (FFTSize - Hop) / 2;
-    const int reflectionPeriod = std::max(1, 2 * (sampleCount - 1));
+    if (int(pcm.size()) <= padding || !frames) return {};
     signalsmith::linear::RealFFT<float> fft(FFTSize);
     std::array<float, FFTSize> hann{}, time{};
     std::array<std::complex<float>, FFTSize / 2> bins{};
@@ -151,10 +148,8 @@ std::vector<float> Spectrogram(const std::vector<float> &pcm) {
     for (int frame = 0; frame < frames; ++frame) {
         for (int i = 0; i < FFTSize; ++i) {
             int sample = frame * Hop + i - padding;
-            if (sample < 0 || sample >= sampleCount) {
-                const int reflected = std::abs(sample) % reflectionPeriod;
-                sample = std::min(reflected, reflectionPeriod - reflected);
-            }
+            if (sample < 0) sample = -sample;
+            if (sample >= int(pcm.size())) sample = 2 * int(pcm.size()) - 2 - sample;
             time[i] = hann[i] * pcm[sample];
         }
         fft.fft(time.data(), bins.data());
@@ -184,8 +179,7 @@ MLMultiArray *Predict(MLModel *model, NSDictionary *inputs, NSString *key, NSErr
     return [[[model predictionFromFeatures:features error:error] featureValueForName:key] multiArrayValue];
 }
 
-NSData *RunModels(const std::vector<float> &spec, const std::vector<float> &rms, float peakRMS,
-                  const std::vector<float> &original, Archive archive, NSError **error) {
+NSData *RunModels(const std::vector<float> &spec, Archive archive, NSError **error) {
     if (archive.size < ProfileOffset + ProfileBytes) return nil;
     static MLModel *encode = nil, *convert = nil;
     if (!encode || !convert) {
@@ -197,7 +191,7 @@ NSData *RunModels(const std::vector<float> &spec, const std::vector<float> &rms,
         if (!convert) return nil;
     }
 
-    MLMultiArray *enrollment = SpectrumInput(spec, EmbeddingFrames, EnrollmentStart(rms, peakRMS), error);
+    MLMultiArray *enrollment = SpectrumInput(spec, EmbeddingFrames, 0, error);
     if (!enrollment) return nil;
     MLMultiArray *source = Predict(encode, @{@"spectrum": enrollment}, @"embedding", error);
     MLMultiArray *target = [[MLMultiArray alloc] initWithShape:@[@1, @(EmbeddingSize), @1] dataType:MLMultiArrayDataTypeFloat32 error:error];
@@ -207,56 +201,38 @@ NSData *RunModels(const std::vector<float> &spec, const std::vector<float> &rms,
 
     std::mt19937 seed(42);
     std::normal_distribution<float> gaussian;
+    std::vector<float> result;
     const int frames = int(spec.size()) / Bins;
-    const int noiseFrames = std::max(frames, InputFrames);
-    std::vector<float> timelineNoise(LatentChannels * noiseFrames);
-    for (float &value : timelineNoise) value = NoiseScale * gaussian(seed);
-
-    std::vector<float> result(frames * Hop);
-    constexpr int fadeSamples = FadeFrames * Hop;
-    for (int start = 0; start < frames; start += OutputFrames - FadeFrames) {
-        const Window window = WindowAt(start, frames);
-        const int count = window.outputCount * Hop;
+    for (int start = 0; start < frames; start += InputFrames - Overlap / Hop) {
+        const int count = std::min(frames - start, InputFrames) * Hop;
+        if (!result.empty() && count <= Overlap) break;
         @autoreleasepool {
-            MLMultiArray *spectrum = SpectrumInput(spec, InputFrames, window.inputStart, error);
+            MLMultiArray *spectrum = SpectrumInput(spec, InputFrames, start, error);
             if (!spectrum) return nil;
             auto *randomSamples = static_cast<float *>(noise.dataPointer);
-            // Both predictions at a join use the same latent noise at the same timestamp.
-            for (int channel = 0; channel < LatentChannels; ++channel) {
-                std::copy_n(timelineNoise.data() + channel * noiseFrames + window.inputStart,
-                            InputFrames, randomSamples + channel * InputFrames);
-            }
+            for (NSInteger i = 0; i < noise.count; ++i) randomSamples[i] = gaussian(seed);
             MLMultiArray *output = Predict(convert, @{@"spectrum": spectrum, @"source": source,
                 @"target": target, @"noise": noise}, @"waveform", error);
-            const int offset = (start - window.inputStart) * Hop;
-            if (output.dataType != MLMultiArrayDataTypeFloat32 ||
-                output.shape.lastObject.integerValue < offset + count) return nil;
+            if (output.dataType != MLMultiArrayDataTypeFloat32 || output.count < count) return nil;
+            const float *rendered = static_cast<const float *>(output.dataPointer);
             const size_t stride = output.strides.lastObject.unsignedIntegerValue;
-            const float *rendered = static_cast<const float *>(output.dataPointer) + offset * stride;
-            float *destination = result.data() + start * Hop;
-            const int blend = start ? fadeSamples : 0;
-            for (int i = 0; i < blend; ++i) {
-                const float mix = Fade(i);
-                destination[i] += mix * (rendered[i * stride] - destination[i]);
+            int copyStart = 0;
+            if (!result.empty()) {
+                const size_t begin = result.size() - Overlap;
+                for (int i = 0; i < Overlap; ++i) {
+                    float mix = float(i) / (Overlap - 1);
+                    result[begin + i] = (1 - mix) * result[begin + i] + mix * rendered[i * stride];
+                }
+                copyStart = Overlap;
             }
-            for (int i = blend; i < count; ++i) destination[i] = rendered[i * stride];
+            for (int i = copyStart; i < count; ++i) result.push_back(rendered[i * stride]);
         }
-        if (start + window.outputCount == frames) break;
     }
-
-    result.resize(original.size());
-    const auto gains = QuietGains(rms, peakRMS);
-    LMVoiceClarity clarity;
-    clarity.reset(LMNeuralVoiceRate);
+    if (result.empty()) return nil;
     float peak = 0.98f;
-    for (size_t i = 0; i < result.size(); ++i) {
-        const size_t frame = i / Hop;
-        const float gain = gains[frame];
-        const float next = gains[std::min(frame + 1, gains.size() - 1)];
-        result[i] *= gain + (next - gain) * (float(i % Hop) / Hop);
-        if (!std::isfinite(result[i])) return nil;
-        result[i] = clarity.mix(original[i], result[i]);
-        peak = std::max(peak, std::abs(result[i]));
+    for (float sample : result) {
+        if (!std::isfinite(sample)) return nil;
+        peak = std::max(peak, std::abs(sample));
     }
     NSMutableData *pcm = [NSMutableData dataWithLength:result.size() * sizeof(int16_t)];
     auto *samples = static_cast<int16_t *>(pcm.mutableBytes);
@@ -271,14 +247,12 @@ NSData *LMRenderReferencePCM(const int16_t *input, size_t frames, int inputRate,
     if (!input || inputRate < 8000 || inputRate > 48000 || frames == 0 || frames > size_t(inputRate) * 10) return nil;
     std::vector<float> pcm;
     if (!Resample(input, frames, inputRate, pcm, error)) return nil;
-    const auto rms = FrameRMS(pcm);
-    const float peakRMS = *std::max_element(rms.begin(), rms.end());
-    if (peakRMS < SilenceRMS) return [NSMutableData dataWithLength:pcm.size() * sizeof(int16_t)];
     auto spectrum = Spectrogram(pcm);
+    if (spectrum.empty()) return nil;
     static NSObject *lock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSObject new]; });
     @synchronized (lock) {
-        return RunModels(spectrum, rms, peakRMS, pcm, ModelArchive(), error);
+        return RunModels(spectrum, ModelArchive(), error);
     }
 }
