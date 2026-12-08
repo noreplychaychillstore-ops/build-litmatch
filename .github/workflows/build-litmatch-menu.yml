@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   benchmark:
@@ -31,8 +32,10 @@ jobs:
             voice-preview/check_seed_client.m voice-menu/SeedVoiceClient.m -o "$RUNNER_TEMP/check-seed-client"
           python voice-preview/check_seed_bridge.py "$RUNNER_TEMP/check-seed-client"
       - name: Install conversion tools
+        if: runner.arch == 'ARM64'
         run: python -m pip install coremltools==8.3.0 torch==2.5.1 numpy==1.26.4
       - name: Download and verify OpenVoice V2
+        if: runner.arch == 'ARM64'
         run: |
           git init "$RUNNER_TEMP/openvoice"
           git -C "$RUNNER_TEMP/openvoice" fetch --depth=1 https://github.com/myshell-ai/OpenVoice.git 74a1d147b17a8c3092dd5430504bd83ef6c7eb23
@@ -45,10 +48,22 @@ jobs:
           9652c27e92b6b2a91632590ac9962ef7ae2b712e5c5b7f4c34ec55ee2b37ab9e  weights/checkpoint.pth
           CHECKSUMS
       - name: Convert and measure the Core ML model
+        if: runner.arch == 'ARM64'
         run: python -u voice-preview/export_openvoice_coreml.py "$RUNNER_TEMP/openvoice" weights PreviewModels --preview-models
       - name: Pack the Core ML models and reference profile
+        if: runner.arch == 'ARM64'
         run: python voice-preview/pack_openvoice_models.py PreviewModels voice-menu/OpenVoiceFemaleProfile.f32 "$RUNNER_TEMP/openvoice.pack"
+      - name: Recover verified model archive for Intel cross-build
+        if: runner.arch == 'X64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 47985371716 --repo "$GITHUB_REPOSITORY" \
+            --name LitmatchVoiceMenu-OpenVoice-ios-arm64 --dir "$RUNNER_TEMP/verified-openvoice"
+          python voice-preview/extract_openvoice_pack.py "$RUNNER_TEMP/verified-openvoice/VoiceMenu.dylib" \
+            83f2fc4ca383ba45432f90c6b43a299c922c44f2a1f6f805f5890d66af2dc724 "$RUNNER_TEMP/openvoice.pack"
       - name: Verify embedded PCM conversion on macOS
+        if: runner.arch == 'ARM64'
         run: |
           xcrun --sdk macosx clang++ -std=c++17 -O2 -fobjc-arc -Ivoice-menu -Ivoice-menu/third_party \
             -framework Foundation -framework AVFoundation -framework CoreML \
