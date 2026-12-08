@@ -9,6 +9,6 @@ case "${1:-menu}" in
 esac
 xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
   -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib \
-  -framework UIKit -framework Foundation \
+  -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
   -install_name "@rpath/$output" -o "$output" "$source"
 xcrun --sdk iphoneos otool -hv "$output"
