@@ -6,7 +6,6 @@
 #import <string.h>
 #import "VoiceRoutes.h"
 #include "VoicePCM.h"
-#import "SeedVoiceClient.h"
 #include "VoicePreview.h"
 #include "ThreeFingerTap.h"
 #if LM_OPENVOICE_ASSETS
@@ -21,12 +20,9 @@
 @property(nonatomic, strong) NSHashTable<UIView *> *hiddenBanners;
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
-@property(nonatomic, weak) UISegmentedControl *previewPreset;
+@property(nonatomic, weak) UILabel *previewVoiceLabel;
 @property(nonatomic, weak) UISwitch *radioPreview;
 @property(nonatomic) BOOL playingRadio;
-@property(nonatomic, weak) UIButton *seedPairingButton;
-@property(nonatomic, weak) UITextField *seedPairingField;
-@property(nonatomic, strong) NSURLSessionDataTask *seedTask;
 @property(nonatomic, strong) NSData *voiceCheck;
 @property(nonatomic) BOOL localVoiceCheck;
 @property(nonatomic) BOOL recording;
@@ -55,8 +51,6 @@
 
 static const int LMPreviewRate = 48000;
 static const NSTimeInterval LMVoiceCheckDuration = 10;
-static NSString *const SeedPairingSetting = @"LMSeedPairing";
-static NSString *const SeedPresetSetting = @"LMSeedPreset";
 static const AVAudioSessionCategoryOptions LMPreviewAudioOptions =
     AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionMixWithOthers;
 
@@ -77,13 +71,13 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
     }
 #if LM_OPENVOICE_ASSETS
     if (voice == LMVoiceFemale) {
-        NSError *error = nil;
-        NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
-        if (!audio) {
+        if (@available(iOS 16.0, *)) {
+            NSError *error = nil;
+            NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
+            NSData *wav = LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
+            if (wav) return wav;
             if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
-            return nil;
         }
-        return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
     }
 #endif
     if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;
@@ -521,31 +515,10 @@ static BOOL IsBanner(UIView *view) {
     previewButtons.distribution = UIStackViewDistributionFillEqually;
     previewButtons.spacing = 10;
 
-    UISegmentedControl *previewPreset = [[UISegmentedControl alloc] initWithItems:@[@"Hiệu ứng", @"Nữ 1", @"Nữ 2"]];
-    previewPreset.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    NSInteger savedPreset = [NSUserDefaults.standardUserDefaults integerForKey:SeedPresetSetting];
-    previewPreset.selectedSegmentIndex = savedPreset >= 0 && savedPreset <= 2 ? savedPreset : 1;
-    [previewPreset addTarget:self action:@selector(changePreviewPreset:) forControlEvents:UIControlEventValueChanged];
-    self.previewPreset = previewPreset;
-
-    UITextField *pairingField = [UITextField new];
-    pairingField.placeholder = @"Dán mã máy Seed-VC";
-    pairingField.accessibilityLabel = pairingField.placeholder;
-    pairingField.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    pairingField.borderStyle = UITextBorderStyleRoundedRect;
-    pairingField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    pairingField.autocorrectionType = UITextAutocorrectionTypeNo;
-    pairingField.keyboardType = UIKeyboardTypeURL;
-    pairingField.returnKeyType = UIReturnKeyDone;
-    pairingField.clearButtonMode = UITextFieldViewModeWhileEditing;
-    [pairingField addTarget:self action:@selector(configureSeedVoice) forControlEvents:UIControlEventEditingDidEndOnExit];
-    pairingField.hidden = YES;
-    self.seedPairingField = pairingField;
-
-    UIButton *pairingButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    pairingButton.tintColor = Accent();
-    [pairingButton addTarget:self action:@selector(configureSeedVoice) forControlEvents:UIControlEventTouchUpInside];
-    self.seedPairingButton = pairingButton;
+    UILabel *previewVoiceLabel = [UILabel new];
+    previewVoiceLabel.textColor = UIColor.whiteColor;
+    previewVoiceLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    self.previewVoiceLabel = previewVoiceLabel;
 
     UILabel *radioLabel = [UILabel new];
     radioLabel.text = @"Rè thử trên máy";
@@ -559,7 +532,7 @@ static BOOL IsBanner(UIView *view) {
     radioRow.alignment = UIStackViewAlignmentCenter;
     radioRow.spacing = 8;
 
-    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[previewPreset, previewButtons, radioRow, pairingField, pairingButton]];
+    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[previewVoiceLabel, previewButtons, radioRow]];
     check.axis = UILayoutConstraintAxisVertical;
     check.spacing = 10;
     check.hidden = YES;
@@ -615,20 +588,9 @@ static BOOL IsBanner(UIView *view) {
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
     self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
     if (self.checkPanel.hidden) {
-        [self.seedPairingField resignFirstResponder];
-        self.seedPairingField.hidden = YES;
         [self stopRecording];
         [self stopPlayback];
     }
-    [self refresh:nil];
-}
-
-- (void)changePreviewPreset:(UISegmentedControl *)sender {
-    [self stopPlayback];
-    self.voiceCheck = nil;
-    [self.seedPairingField resignFirstResponder];
-    self.seedPairingField.hidden = YES;
-    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegmentIndex forKey:SeedPresetSetting];
     [self refresh:nil];
 }
 
@@ -640,27 +602,6 @@ static BOOL IsBanner(UIView *view) {
     } else {
         [self refresh:nil];
     }
-}
-
-- (void)configureSeedVoice {
-    UITextField *field = self.seedPairingField;
-    if (field.hidden) {
-        field.hidden = NO;
-        field.text = nil;
-        [field becomeFirstResponder];
-        [self refresh:nil];
-        return;
-    }
-    NSString *code = [field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (![[LMSeedVoiceClient alloc] initWithPairingCode:code ?: @""]) {
-        [self refresh:@"Mã kết nối sai. Dán nguyên dòng từ seed-voice-pairing.txt."];
-        return;
-    }
-    [NSUserDefaults.standardUserDefaults setObject:code forKey:SeedPairingSetting];
-    [field resignFirstResponder];
-    field.text = nil;
-    field.hidden = YES;
-    [self refresh:nil];
 }
 
 - (BOOL)preparePreviewSession {
@@ -731,30 +672,6 @@ static BOOL IsBanner(UIView *view) {
         return;
     }
     if (self.requestingMicrophone || self.pendingPreview) return;
-    BOOL seed = self.previewPreset.selectedSegmentIndex > 0;
-    if (seed && LMActiveVoiceRoute()) {
-        [self refresh:@"Kết thúc cuộc gọi để thu thử bằng Seed-VC."];
-        return;
-    }
-    if (seed) {
-        NSString *code = [NSUserDefaults.standardUserDefaults stringForKey:SeedPairingSetting];
-        if (![[LMSeedVoiceClient alloc] initWithPairingCode:code ?: @""]) {
-            if (self.seedPairingField.hidden) [self configureSeedVoice];
-            return;
-        }
-        [self.seedPairingField resignFirstResponder];
-        self.seedPairingField.hidden = YES;
-    }
-#if LM_OPENVOICE_ASSETS
-    if (!seed && self.selectedVoice == LMVoiceFemale && !LMActiveVoiceRoute()) {
-        if (@available(iOS 16.0, *)) {
-            // The bundled Core ML model can load on this OS.
-        } else {
-            [self refresh:@"Giọng Nữ trong Check Voice yêu cầu iOS 16 trở lên."];
-            return;
-        }
-    }
-#endif
     [self stopPlayback];
     if (!LMActiveVoiceRoute()) {
         NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
@@ -820,10 +737,7 @@ static BOOL IsBanner(UIView *view) {
         [self finishVoiceCheck:@"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
         return;
     }
-    NSInteger preset = self.previewPreset.selectedSegmentIndex;
-    NSUInteger voice = preset > 0 ? 0 : self.selectedVoice;
-    NSString *pairing = [NSUserDefaults.standardUserDefaults stringForKey:SeedPairingSetting];
-    if (preset > 0) [self restorePreviewSession];
+    NSUInteger voice = self.selectedVoice;
     self.pendingPreview = url;
     [self refresh:nil];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -832,24 +746,6 @@ static BOOL IsBanner(UIView *view) {
             [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.pendingPreview != url) return;
-                if (audio && preset > 0) {
-                    LMSeedVoiceClient *client = [[LMSeedVoiceClient alloc] initWithPairingCode:pairing ?: @""];
-                    if (client) {
-                        self.seedTask = [client render:audio preset:(NSUInteger)preset completion:^(NSData *result, NSString *error) {
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                if (self.pendingPreview != url) return;
-                                self.seedTask = nil;
-                                self.pendingPreview = nil;
-                                self.voiceCheck = result;
-                                [self finishVoiceCheck:error];
-                            });
-                        }];
-                        return;
-                    }
-                    self.pendingPreview = nil;
-                    [self finishVoiceCheck:@"Dán lại mã kết nối máy Seed-VC."];
-                    return;
-                }
                 self.pendingPreview = nil;
                 self.voiceCheck = audio;
                 [self finishVoiceCheck:@"Không xử lý được bản thu. Bấm Thu thử để thử lại."];
@@ -883,10 +779,6 @@ static BOOL IsBanner(UIView *view) {
     BOOL radio = self.radioPreview.on;
     if (radio && LMActiveVoiceRoute()) {
         [self refresh:@"Rời phòng để nghe thử hiệu ứng rè."];
-        return;
-    }
-    if (self.previewPreset.selectedSegmentIndex > 0 && LMActiveVoiceRoute()) {
-        [self refresh:@"Kết thúc cuộc gọi để nghe bản thu Seed-VC."];
         return;
     }
     [self.player stop];
@@ -938,8 +830,6 @@ static BOOL IsBanner(UIView *view) {
         if (self.recorder) [self finishLocalRecording:self.recorder successfully:NO];
         if (self.pendingPreview) {
             self.pendingPreview = nil;
-            [self.seedTask cancel];
-            self.seedTask = nil;
             [self finishVoiceCheck:@"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
         }
         if (self.player) [self stopPlayback];
@@ -996,13 +886,7 @@ static BOOL IsBanner(UIView *view) {
     }
     BOOL pending = self.requestingMicrophone || self.pendingPreview;
     self.recordButton.enabled = !pending;
-    BOOL seed = self.previewPreset.selectedSegmentIndex > 0;
-    self.previewPreset.enabled = !pending && !self.recording;
     self.radioPreview.enabled = !pending && !self.recording;
-    self.seedPairingButton.hidden = !seed;
-    self.seedPairingButton.enabled = !pending && !self.recording;
-    [self.seedPairingButton setTitle:self.seedPairingField.hidden ? @"Kết nối máy Seed-VC" : @"Lưu mã kết nối"
-                           forState:UIControlStateNormal];
     UIButtonConfiguration *recordStyle = self.recordButton.configuration;
     recordStyle.title = self.recording ? @"Dừng thu" : self.pendingPreview ? @"Đang xử lý" : @"Thu thử";
     recordStyle.image = [UIImage systemImageNamed:self.recording ? @"stop.fill" : @"mic.fill"];
@@ -1016,12 +900,18 @@ static BOOL IsBanner(UIView *view) {
         config.baseForegroundColor = active ? Accent() : UIColor.whiteColor;
         choice.configuration = config;
         choice.accessibilityTraits = active ? UIAccessibilityTraitButton | UIAccessibilityTraitSelected : UIAccessibilityTraitButton;
+        if (active) self.previewVoiceLabel.text = [NSString stringWithFormat:@"Giọng thử · %@", config.title];
     }
 }
 
 - (void)choose:(UIButton *)choice {
     NSUInteger index = (NSUInteger)choice.tag;
     if (index > LMVoiceDistortion) return;
+    if (index != self.selectedVoice) {
+        self.pendingPreview = nil;
+        self.voiceCheck = nil;
+        [self stopPlayback];
+    }
     self.selectedVoice = index;
     LMSelectVoice(index);
     [self refresh:nil];
@@ -1033,8 +923,6 @@ static BOOL IsBanner(UIView *view) {
     self.checkPanel.hidden = YES;
     [self stopRecording];
     self.pendingPreview = nil;
-    [self.seedTask cancel];
-    self.seedTask = nil;
     [self stopPlayback];
     self.voiceCheck = nil;
     [self.overlay removeFromSuperview];
@@ -1072,7 +960,7 @@ static void InstallMenuTouchMonitor(VoiceMenu *menu) {
 
 __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
-        [NSUserDefaults.standardUserDefaults registerDefaults:@{BannerSetting: @YES, SeedPresetSetting: @1}];
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{BannerSetting: @YES}];
         LMInstallVoiceHooks();
         InstallAdFilters();
         static VoiceMenu *menu;
