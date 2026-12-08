@@ -339,25 +339,32 @@ static BOOL IsBanner(UIView *view) {
     tabs.selectedSegmentIndex = 0;
     [tabs addTarget:self action:@selector(changeTab:) forControlEvents:UIControlEventValueChanged];
     [card addArrangedSubview:tabs];
-    UILabel *info = [UILabel new];
-    info.numberOfLines = 0;
-    info.textColor = UIColor.whiteColor;
-    info.font = [UIFont systemFontOfSize:14];
-    info.text = @"Bật mic trong cuộc gọi rồi thu tối đa 10 giây. Bản thu sẽ tự phát khi dừng.";
-    UIButton *record = [UIButton buttonWithType:UIButtonTypeSystem];
-    [record setTitle:@"Thu thử" forState:UIControlStateNormal];
+    UIButtonConfiguration *recordStyle = [UIButtonConfiguration filledButtonConfiguration];
+    recordStyle.title = @"Thu thử";
+    recordStyle.image = [UIImage systemImageNamed:@"mic.fill"];
+    recordStyle.imagePadding = 6;
+    recordStyle.baseBackgroundColor = Accent();
+    recordStyle.baseForegroundColor = UIColor.blackColor;
+    recordStyle.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    UIButton *record = [UIButton buttonWithConfiguration:recordStyle primaryAction:nil];
     [record addTarget:self action:@selector(toggleRecording) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
-    [play setTitle:@"Nghe lại" forState:UIControlStateNormal];
+    UIButtonConfiguration *playStyle = [UIButtonConfiguration grayButtonConfiguration];
+    playStyle.title = @"Nghe lại";
+    playStyle.image = [UIImage systemImageNamed:@"play.fill"];
+    playStyle.imagePadding = 6;
+    playStyle.baseForegroundColor = Accent();
+    playStyle.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    UIButton *play = [UIButton buttonWithConfiguration:playStyle primaryAction:nil];
     [play addTarget:self action:@selector(playRecording) forControlEvents:UIControlEventTouchUpInside];
     for (UIButton *button in @[record, play]) {
-        button.tintColor = Accent();
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     }
     self.recordButton = record;
     self.playButton = play;
-    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[info, record, play]];
-    check.axis = UILayoutConstraintAxisVertical;
+    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[record, play]];
+    check.axis = UILayoutConstraintAxisHorizontal;
+    check.distribution = UIStackViewDistributionFillEqually;
+    check.spacing = 10;
     check.hidden = YES;
     self.checkPanel = check;
     [card addArrangedSubview:check];
@@ -505,7 +512,10 @@ static BOOL IsBanner(UIView *view) {
 - (void)refresh:(NSString *)message {
     self.status.text = message;
     self.status.hidden = self.status.text.length == 0 || (self.adPanel && !self.adPanel.hidden);
-    [self.recordButton setTitle:self.recording ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
+    UIButtonConfiguration *recordStyle = self.recordButton.configuration;
+    recordStyle.title = self.recording ? @"Dừng thu" : @"Thu thử";
+    recordStyle.image = [UIImage systemImageNamed:self.recording ? @"stop.fill" : @"mic.fill"];
+    self.recordButton.configuration = recordStyle;
     self.playButton.enabled = self.voiceCheck != nil && !self.recording;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == self.selectedVoice;
