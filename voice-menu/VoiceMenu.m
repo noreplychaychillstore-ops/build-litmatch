@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <math.h>
 #import <string.h>
 #import "VoiceRoutes.h"
 
@@ -29,6 +31,48 @@
 static UIColor *Accent(void) {
     return [UIColor colorWithRed:0.23 green:0.91 blue:0.96 alpha:1];
 }
+
+@interface LMRGBStrip : UIView
+@end
+
+@implementation LMRGBStrip
++ (Class)layerClass {
+    return CAGradientLayer.class;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    CAGradientLayer *gradient = (CAGradientLayer *)self.layer;
+    [gradient removeAnimationForKey:@"rgb"];
+    gradient.cornerRadius = 1.5;
+    gradient.startPoint = CGPointMake(0, 0.5);
+    gradient.endPoint = CGPointMake(1, 0.5);
+    NSArray<UIColor *> *palette = @[
+        [UIColor colorWithRed:1 green:0.24 blue:0.38 alpha:1],
+        [UIColor colorWithRed:1 green:0.78 blue:0.23 alpha:1],
+        [UIColor colorWithRed:0.31 green:0.97 blue:0.52 alpha:1],
+        [UIColor colorWithRed:0.18 green:0.86 blue:1 alpha:1],
+        [UIColor colorWithRed:0.41 green:0.45 blue:1 alpha:1],
+        [UIColor colorWithRed:0.89 green:0.32 blue:1 alpha:1],
+    ];
+    NSMutableArray *stages = [NSMutableArray arrayWithCapacity:palette.count + 1];
+    for (NSUInteger phase = 0; phase <= palette.count; phase++) {
+        NSMutableArray *colors = [NSMutableArray arrayWithCapacity:palette.count];
+        for (NSUInteger i = 0; i < palette.count; i++)
+            [colors addObject:(__bridge id)palette[(i + palette.count - phase) % palette.count].CGColor];
+        [stages addObject:colors];
+    }
+    gradient.colors = stages.firstObject;
+    if (self.window && !UIAccessibilityIsReduceMotionEnabled()) {
+        CAKeyframeAnimation *cycle = [CAKeyframeAnimation animationWithKeyPath:@"colors"];
+        cycle.values = stages;
+        cycle.calculationMode = kCAAnimationLinear;
+        cycle.duration = 1.2;
+        cycle.repeatCount = HUGE_VALF;
+        [gradient addAnimation:cycle forKey:@"rgb"];
+    }
+}
+@end
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
 static BOOL launchGateInstalled, returnGateInstalled;
@@ -297,20 +341,31 @@ static BOOL IsBanner(UIView *view) {
         [close.heightAnchor constraintEqualToConstant:44],
         [close.widthAnchor constraintEqualToConstant:44]
     ]];
+    UILabel *credit = [UILabel new];
+    credit.text = @"Developer Mphong...Tele : @xinkiu";
+    credit.textColor = UIColor.whiteColor;
+    credit.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    credit.adjustsFontSizeToFitWidth = YES;
+    credit.minimumScaleFactor = 0.75;
+    LMRGBStrip *strip = [LMRGBStrip new];
+    [strip.heightAnchor constraintEqualToConstant:3].active = YES;
     UILabel *title = [UILabel new];
     title.text = @"30x10th Fake giọng Litmatch";
     title.numberOfLines = 0;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:20];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    [header addSubview:title];
+    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[credit, strip, title]];
+    heading.axis = UILayoutConstraintAxisVertical;
+    heading.spacing = 6;
+    heading.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:heading];
     [NSLayoutConstraint activateConstraints:@[
-        [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
-        [title.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-4],
-        [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-        [title.topAnchor constraintGreaterThanOrEqualToAnchor:header.topAnchor constant:4],
-        [title.bottomAnchor constraintLessThanOrEqualToAnchor:header.bottomAnchor constant:-4]
+        [heading.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [heading.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-4],
+        [heading.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [heading.topAnchor constraintGreaterThanOrEqualToAnchor:header.topAnchor constant:4],
+        [heading.bottomAnchor constraintLessThanOrEqualToAnchor:header.bottomAnchor constant:-4]
     ]];
     UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Chức Năng", @"Check Voice"]];
     tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
