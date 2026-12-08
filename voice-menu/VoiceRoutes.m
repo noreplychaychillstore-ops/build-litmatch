@@ -423,7 +423,10 @@ static void InstallAgora(void) {
 static void TRTCStarted(id cloud) {
     dispatch_async(dispatch_get_main_queue(), ^{
         // Some SDK versions route the legacy start through startLocalAudio:.
-        if (activeTRTC == cloud && activeTRTCMic) return;
+        if (activeTRTC == cloud && activeTRTCMic) {
+            ApplyTRTC();
+            return;
+        }
         activeTRTC = cloud;
         activeTRTCMic = YES;
         ApplyTRTC();
@@ -491,6 +494,16 @@ static void InstallTRTC(void) {
             attach(cloud);
             ((void (*)(id, SEL))prior)(cloud, legacy);
             TRTCStarted(cloud);
+        }));
+    }
+    SEL mute = NSSelectorFromString(@"muteLocalAudio:");
+    Method muteMethod = FindMethod(cls, mute, "v20@0:8B16");
+    if (muteMethod) {
+        IMP prior = method_getImplementation(muteMethod);
+        method_setImplementation(muteMethod, imp_implementationWithBlock(^(id cloud, bool muted) {
+            if (!muted) attach(cloud);
+            ((void (*)(id, SEL, bool))prior)(cloud, mute, muted);
+            if (!muted) TRTCStarted(cloud);
         }));
     }
     for (NSString *name in @[@"stopLocalAudio", @"exitRoom"]) {

@@ -51,6 +51,7 @@
 @implementation TRTCCloud
 - (void)startLocalAudio:(NSInteger)quality {}
 - (void)stopLocalAudio {}
+- (void)muteLocalAudio:(bool)muted { self.manager.voiceChangerType = 0; }
 - (id)getAudioEffectManager { return self.manager; }
 @end
 
@@ -93,6 +94,9 @@ int main(void) {
         NSCAssert([LMActiveVoiceRoute() isEqualToString:@"Tencent TRTC"], @"TRTC route was not tracked");
         LMSelectVoice(1);
         NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not update to the SDK man preset");
+        [trtc muteLocalAudio:NO];
+        RunMainQueue();
+        NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not reapply on unmute");
         [trtc stopLocalAudio];
         RunMainQueue();
         NSCAssert(trtc.manager.voiceChangerType == 0 && !LMActiveVoiceRoute(), @"TRTC did not reset on mic stop");
