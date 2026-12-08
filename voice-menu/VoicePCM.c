@@ -7,7 +7,12 @@ static float sample_at(const float *ring, unsigned head, float delay) {
     float fraction = delay - offset;
     unsigned first = (head - offset) & (LMVoiceRingSize - 1);
     unsigned second = (first - 1) & (LMVoiceRingSize - 1);
-    return ring[first] + fraction * (ring[second] - ring[first]);
+    float p0 = ring[(first + 1) & (LMVoiceRingSize - 1)];
+    float p1 = ring[first], p2 = ring[second];
+    float p3 = ring[(second - 1) & (LMVoiceRingSize - 1)];
+    return p1 + 0.5f * fraction * (p2 - p0 + fraction *
+        (2.0f*p0 - 5.0f*p1 + 4.0f*p2 - p3 + fraction *
+        (3.0f*(p1 - p2) + p3 - p0)));
 }
 
 void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
@@ -22,12 +27,12 @@ void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
     }
     if (mode == 0) return;
 
-    const float ratio = mode == 2 ? 1.32f : 0.87f;
-    const float span = rate * 0.050f;
+    const float ratio = mode == 2 ? 1.23f : 0.92f;
+    const float span = rate * 0.033f;
     const float step = (1.0f - ratio) / span;
     const float smoothing = 1.0f - expf(-6.2831853f * 480.0f / rate);
-    const float bassGain = mode == 2 ? 0.70f : 1.24f;
-    const float trebleGain = mode == 2 ? 1.10f : 0.92f;
+    const float bassGain = mode == 2 ? 0.82f : 1.13f;
+    const float trebleGain = mode == 2 ? 1.04f : 0.97f;
 
     for (size_t frame = 0; frame < frames; ++frame) {
         const float a = s->phase;
@@ -37,8 +42,8 @@ void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
             size_t index = frame * (size_t)channels + (size_t)channel;
             float *ring = s->ring[channel];
             ring[s->write] = pcm[index];
-            float x = w * sample_at(ring, s->write, a * span)
-                    + (1.0f - w) * sample_at(ring, s->write, b * span);
+            float x = w * sample_at(ring, s->write, 2 + a * span)
+                    + (1.0f - w) * sample_at(ring, s->write, 2 + b * span);
             s->bass[channel] += smoothing * (x - s->bass[channel]);
             float y = bassGain * s->bass[channel] + trebleGain * (x - s->bass[channel]);
             pcm[index] = (int16_t)fminf(32767.0f, fmaxf(-32768.0f, y));

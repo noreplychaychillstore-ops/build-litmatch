@@ -14,6 +14,7 @@
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
 @property(nonatomic, strong) NSData *voiceCheck;
+@property(nonatomic, copy) NSString *voiceCheckSource;
 @property(nonatomic) BOOL recording;
 @property(nonatomic) NSUInteger selectedVoice;
 @property(nonatomic, strong) AVAudioPlayer *player;
@@ -348,6 +349,7 @@ static BOOL IsBanner(UIView *view) {
     [self.player stop];
     self.player = nil;
     self.voiceCheck = nil;
+    self.voiceCheckSource = nil;
     LMBeginVoiceCheck();
     self.recording = YES;
     __weak VoiceMenu *weakSelf = self;
@@ -364,9 +366,12 @@ static BOOL IsBanner(UIView *view) {
     self.recording = NO;
     [self.recordTimer invalidate];
     self.recordTimer = nil;
+    self.voiceCheckSource = LMVoiceCheckSource();
     self.voiceCheck = LMEndVoiceCheck();
     if (!self.voiceCheck) {
-        [self refresh:@"Không nhận được mẫu mic từ Agora hoặc TRTC. Thoát cuộc gọi, vào lại và bật mic."];
+        NSString *route = LMActiveVoiceRoute();
+        [self refresh:route ? [NSString stringWithFormat:@"%@ có mẫu mic, nhưng bản thu trống. Bấm Thu thử và đợi vài giây trước khi dừng.", route]
+                            : @"Không có mẫu mic từ Agora hoặc TRTC. Vào lại cuộc gọi và bật mic."];
     } else if (self.overlay && !self.checkPanel.hidden) {
         [self playRecording];
     } else {
@@ -385,7 +390,8 @@ static BOOL IsBanner(UIView *view) {
     } else if (![self.player play]) {
         [self refresh:@"iOS chưa phát được trong cuộc gọi. Rời cuộc gọi rồi bấm Nghe lại."];
     } else {
-        [self refresh:@"Đang nghe lại bản thu."];
+        NSString *route = self.voiceCheckSource ?: @"mic";
+        [self refresh:[NSString stringWithFormat:@"Đang phát %.1f giây từ %@.", self.player.duration, route]];
     }
 }
 
@@ -434,6 +440,7 @@ static BOOL IsBanner(UIView *view) {
     [self.player stop];
     self.player = nil;
     self.voiceCheck = nil;
+    self.voiceCheckSource = nil;
     [self.overlay removeFromSuperview];
     self.choices = nil;
 }

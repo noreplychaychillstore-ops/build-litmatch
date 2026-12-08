@@ -28,13 +28,22 @@
 
 @protocol LMTRTCFrame
 - (NSData *)data;
+- (void)setData:(NSData *)pcm;
 - (NSInteger)sampleRate;
 - (int)channels;
 @end
 
 @protocol LMTRTCCloud <NSObject>
 - (void)setAudioFrameDelegate:(id)observer;
+- (int)setLocalProcessedAudioFrameDelegateFormat:(id)format;
 - (void)setVoiceChangerType:(NSInteger)value;
+@end
+
+@protocol LMTRTCFormat <NSObject>
+- (void)setSampleRate:(NSInteger)rate;
+- (void)setChannels:(int)channels;
+- (void)setSamplesPerCall:(int)samples;
+- (void)setMode:(NSInteger)mode;
 @end
 
 @protocol LMTRTCFrameDelegate <NSObject>
@@ -49,6 +58,8 @@ static BOOL activeTRTCMic; // Main queue only.
 static const char agoraObserverKey, trtcObserverKey, trtcDelegateKey;
 static os_unfair_lock dspLock = OS_UNFAIR_LOCK_INIT;
 static LMVoiceDSP agoraDSP;
+static os_unfair_lock trtcDSPLock = OS_UNFAIR_LOCK_INIT;
+static LMVoiceDSP trtcDSP;
 static os_unfair_lock captureLock = OS_UNFAIR_LOCK_INIT;
 static int16_t capturePCM[48000 * 10];
 static BOOL checking;
@@ -76,6 +87,13 @@ NSString *LMActiveVoiceRoute(void) {
     }
 }
 
+NSString *LMVoiceCheckSource(void) {
+    os_unfair_lock_lock(&captureLock);
+    LMRoute source = captured ? captureRoute : LMNoRoute;
+    os_unfair_lock_unlock(&captureLock);
+    return source == LMAgoraRoute ? @"Agora" : source == LMTRTCRoute ? @"Tencent TRTC" : nil;
+}
+
 static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int rate, int channels) {
     atomic_store(&lastFrame[source], NowMs());
     if (!os_unfair_lock_trylock(&captureLock)) return;
@@ -101,7 +119,7 @@ void LMBeginVoiceCheck(void) {
     os_unfair_lock_lock(&captureLock);
     captured = 0;
     captureRate = 0;
-    captureRoute = CurrentRoute();
+    captureRoute = LMNoRoute;
     checking = YES;
     os_unfair_lock_unlock(&captureLock);
 }
@@ -178,6 +196,7 @@ NSData *LMEndVoiceCheck(void) {
 
 @interface LMTRTCObserver : NSObject
 @property(nonatomic, weak) id<LMTRTCFrameDelegate> upstream;
+@property(atomic) BOOL processFrames;
 @end
 
 @implementation LMTRTCObserver
@@ -197,6 +216,18 @@ NSData *LMEndVoiceCheck(void) {
     if (!data.length || channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return;
     size_t stride = sizeof(int16_t) * (size_t)channels;
     if (data.length % stride || data.length / stride > 4800) return;
+    int mode = atomic_load(&voiceMode);
+    if (self.processFrames && os_unfair_lock_trylock(&trtcDSPLock)) {
+        if (mode) {
+            NSMutableData *adjusted = [data mutableCopy];
+            LMProcessVoice(&trtcDSP, adjusted.mutableBytes, data.length / stride, (int)rate, channels, mode);
+            [frame setData:adjusted];
+            data = adjusted;
+        } else {
+            trtcDSP.mode = 0;
+        }
+        os_unfair_lock_unlock(&trtcDSPLock);
+    }
     ReceivePCM(LMTRTCRoute, data.bytes, data.length / stride, (int)rate, channels);
 }
 @end
@@ -223,7 +254,8 @@ static void ApplyTRTC(void) {
     id<LMTRTCCloud> cloud = activeTRTC;
     if (activeTRTCMic && [cloud respondsToSelector:@selector(setVoiceChangerType:)]) {
         static const NSInteger modes[] = {0, 3, 2}; // TXVoiceChangeType: off, uncle, girl.
-        [cloud setVoiceChangerType:modes[atomic_load(&voiceMode)]];
+        LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+        [cloud setVoiceChangerType:observer.processFrames ? 0 : modes[atomic_load(&voiceMode)]];
     }
 }
 
@@ -284,6 +316,16 @@ static void TRTCStarted(id cloud) {
         activeTRTC = cloud;
         activeTRTCMic = YES;
         ApplyTRTC();
+        LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+        if (!observer.processFrames) return;
+        uint64_t started = NowMs();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (activeTRTC == cloud && activeTRTCMic &&
+                atomic_load(&lastFrame[LMTRTCRoute]) < started) {
+                observer.processFrames = NO;
+                ApplyTRTC();
+            }
+        });
     });
 }
 
@@ -316,6 +358,19 @@ static void InstallTRTC(void) {
         LMTRTCObserver *observer = [LMTRTCObserver new];
         NSPointerArray *saved = objc_getAssociatedObject(cloud, &trtcDelegateKey);
         if (saved.count) observer.upstream = (__bridge id)[saved pointerAtIndex:0];
+        id<LMTRTCFormat> format = [NSClassFromString(@"TRTCAudioFrameDelegateFormat") new];
+        if (!observer.upstream && [format respondsToSelector:@selector(setMode:)] &&
+            [format respondsToSelector:@selector(setSampleRate:)] &&
+            [format respondsToSelector:@selector(setChannels:)] &&
+            [format respondsToSelector:@selector(setSamplesPerCall:)] &&
+            [cloud respondsToSelector:@selector(setLocalProcessedAudioFrameDelegateFormat:)] &&
+            [NSClassFromString(@"TRTCAudioFrame") instancesRespondToSelector:@selector(setData:)]) {
+            [format setSampleRate:48000];
+            [format setChannels:1];
+            [format setSamplesPerCall:960];
+            [format setMode:0]; // TRTCAudioFrameOperationModeReadWrite.
+            observer.processFrames = [(id<LMTRTCCloud>)cloud setLocalProcessedAudioFrameDelegateFormat:format] == 0;
+        }
         objc_setAssociatedObject(cloud, &trtcObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         ((void (*)(id, SEL, id))setOriginal)(cloud, setDelegate, observer);
     };
