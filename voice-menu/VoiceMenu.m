@@ -56,6 +56,8 @@ static void InstallAgoraHook(void) {
 @interface VoiceMenu : NSObject
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UILabel *status;
+@property(nonatomic, weak) UILabel *info;
+@property(nonatomic, weak) UIStackView *presetRows;
 @property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
 - (void)show:(UIButton *)sender;
@@ -63,7 +65,7 @@ static void InstallAgoraHook(void) {
 @end
 
 static UIColor *Accent(void) {
-    return [UIColor colorWithRed:0.79 green:0.74 blue:1 alpha:1];
+    return [UIColor colorWithRed:0.23 green:0.91 blue:0.96 alpha:1];
 }
 
 static id CurrentEngine(void) {
@@ -126,10 +128,10 @@ static id CurrentEngine(void) {
     card.spacing = 14;
     card.layoutMargins = UIEdgeInsetsMake(18, 18, 18, 18);
     card.layoutMarginsRelativeArrangement = YES;
-    card.backgroundColor = [UIColor colorWithRed:0.11 green:0.09 blue:0.18 alpha:1];
+    card.backgroundColor = [UIColor colorWithRed:0.085 green:0.09 blue:0.12 alpha:1];
     card.layer.cornerRadius = 24;
     card.layer.borderWidth = 1;
-    card.layer.borderColor = [Accent() colorWithAlphaComponent:0.22].CGColor;
+    card.layer.borderColor = [Accent() colorWithAlphaComponent:0.72].CGColor;
     card.translatesAutoresizingMaskIntoConstraints = NO;
     [overlay addSubview:card];
     UILayoutGuide *safe = overlay.safeAreaLayoutGuide;
@@ -141,49 +143,105 @@ static id CurrentEngine(void) {
         [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24]
     ]];
 
+    UIView *header = [UIView new];
+    [header.heightAnchor constraintEqualToConstant:44].active = YES;
+    [card addArrangedSubview:header];
+    UIView *handle = [UIView new];
+    handle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+    handle.layer.cornerRadius = 2.5;
+    handle.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:handle];
+    [header addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    close.tintColor = UIColor.whiteColor;
+    close.accessibilityLabel = @"Đóng";
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:close];
+    [NSLayoutConstraint activateConstraints:@[
+        [handle.centerXAnchor constraintEqualToAnchor:header.centerXAnchor],
+        [handle.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [handle.widthAnchor constraintEqualToConstant:38],
+        [handle.heightAnchor constraintEqualToConstant:5],
+        [close.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [close.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        [close.heightAnchor constraintEqualToConstant:44],
+        [close.widthAnchor constraintEqualToConstant:44]
+    ]];
     UILabel *title = [UILabel new];
     title.text = @"30x10th Fake giọng Litmatch";
     title.numberOfLines = 0;
+    title.textAlignment = NSTextAlignmentCenter;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:24];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
     [card addArrangedSubview:title];
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Thông tin"]];
+    tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    tabs.selectedSegmentIndex = 0;
+    [tabs addTarget:self action:@selector(changeTab:) forControlEvents:UIControlEventValueChanged];
+    [card addArrangedSubview:tabs];
+    UILabel *info = [UILabel new];
+    info.numberOfLines = 0;
+    info.textColor = UIColor.whiteColor;
+    info.font = [UIFont systemFontOfSize:14];
+    info.text = @"Hiệu ứng áp dụng cho mic trong cuộc gọi Agora. Chọn Gốc để tắt hiệu ứng.";
+    info.hidden = YES;
+    self.info = info;
+    [card addArrangedSubview:info];
     UILabel *status = [UILabel new];
     status.textColor = Accent();
     status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     status.numberOfLines = 0;
     self.status = status;
-    [card addArrangedSubview:status];
 
     UIStackView *row = [UIStackView new];
+    row.axis = UILayoutConstraintAxisVertical;
     row.spacing = 8;
-    row.distribution = UIStackViewDistributionFillEqually;
     [card addArrangedSubview:row];
+    self.presetRows = row;
     NSMutableArray<UIButton *> *choices = [NSMutableArray array];
     NSArray<NSString *> *labels = @[@"Gốc", @"Nam", @"Nữ"];
-    NSArray<NSString *> *icons = @[@"waveform", @"waveform.path", @"sparkles"];
     for (NSUInteger i = 0; i < labels.count; i++) {
         UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
         config.title = labels[i];
-        config.image = [UIImage systemImageNamed:icons[i]];
-        config.imagePlacement = NSDirectionalRectEdgeTop;
-        config.imagePadding = 7;
+        config.imagePlacement = NSDirectionalRectEdgeTrailing;
+        config.imagePadding = 10;
+        config.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
         config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
         UIButton *choice = [UIButton buttonWithConfiguration:config primaryAction:nil];
         choice.tag = i;
-        [choice.heightAnchor constraintEqualToConstant:70].active = YES;
+        choice.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
+        [choice.heightAnchor constraintEqualToConstant:46].active = YES;
         [choice addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
         [row addArrangedSubview:choice];
         [choices addObject:choice];
     }
     self.choices = choices;
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    [close setTitle:@"Đóng" forState:UIControlStateNormal];
-    [close setTitleColor:Accent() forState:UIControlStateNormal];
-    [close.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-    [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
-    [card addArrangedSubview:close];
+    [card addArrangedSubview:status];
     [self refresh:nil];
+}
+
+- (void)changeTab:(UISegmentedControl *)sender {
+    self.presetRows.hidden = sender.selectedSegmentIndex != 0;
+    self.info.hidden = !self.presetRows.hidden;
+    [self refresh:nil];
+}
+
+- (void)drag:(UIPanGestureRecognizer *)gesture {
+    UIView *card = gesture.view.superview;
+    UIView *overlay = self.overlay;
+    if (!card || !overlay) return;
+    CGPoint delta = [gesture translationInView:overlay];
+    CGRect safe = overlay.safeAreaLayoutGuide.layoutFrame;
+    CGRect frame = card.frame;
+    CGFloat dx = MAX(CGRectGetMinX(safe) - CGRectGetMinX(frame),
+                     MIN(delta.x, CGRectGetMaxX(safe) - CGRectGetMaxX(frame)));
+    CGFloat dy = MAX(CGRectGetMinY(safe) - CGRectGetMinY(frame),
+                     MIN(delta.y, CGRectGetMaxY(safe) - CGRectGetMaxY(frame)));
+    card.transform = CGAffineTransformTranslate(card.transform, dx, dy);
+    [gesture setTranslation:CGPointZero inView:overlay];
 }
 
 - (void)refresh:(NSString *)message {
@@ -191,8 +249,9 @@ static id CurrentEngine(void) {
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == selected;
         UIButtonConfiguration *config = choice.configuration;
-        config.baseBackgroundColor = active ? Accent() : [UIColor colorWithWhite:1 alpha:0.12];
-        config.baseForegroundColor = active ? [UIColor colorWithWhite:0.12 alpha:1] : UIColor.whiteColor;
+        config.image = [UIImage systemImageNamed:active ? @"largecircle.fill.circle" : @"circle"];
+        config.baseBackgroundColor = active ? [Accent() colorWithAlphaComponent:0.17] : [UIColor colorWithWhite:1 alpha:0.08];
+        config.baseForegroundColor = active ? Accent() : UIColor.whiteColor;
         choice.configuration = config;
         choice.accessibilityTraits = active ? UIAccessibilityTraitButton | UIAccessibilityTraitSelected : UIAccessibilityTraitButton;
     }
