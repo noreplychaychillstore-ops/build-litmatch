@@ -71,6 +71,7 @@ static void InstallAgoraHook(void) {
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
 @property(nonatomic, copy) NSString *recordPath;
+@property(nonatomic) BOOL recordingReady;
 @property(nonatomic, strong) id<LMRecordingEngine> recordingEngine;
 @property(nonatomic, strong) AVAudioPlayer *player;
 @property(nonatomic, strong) NSTimer *recordTimer;
@@ -293,6 +294,7 @@ static id CurrentEngine(void) {
     }
     if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
     self.recordPath = path;
+    self.recordingReady = NO;
     self.recordingEngine = engine;
     __weak VoiceMenu *weakSelf = self;
     self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
@@ -307,18 +309,58 @@ static id CurrentEngine(void) {
     self.recordTimer = nil;
     int result = [self.recordingEngine stopAudioRecording];
     self.recordingEngine = nil;
-    [self refresh:result == 0 ? @"Đã dừng thu. Bấm Nghe lại." :
-        [NSString stringWithFormat:@"Agora báo lỗi khi dừng thu (%d).", result]];
+    if (result != 0) {
+        [self refresh:[NSString stringWithFormat:@"Agora báo lỗi khi dừng thu (%d).", result]];
+        return;
+    }
+    [self refresh:@"Đang lưu bản thu…"];
+    [self waitForRecording:self.recordPath attempts:12];
+}
+
+- (void)waitForRecording:(NSString *)path attempts:(NSUInteger)attempts {
+    if (!path || ![self.recordPath isEqualToString:path] || self.recordingEngine) return;
+    NSError *fileError = nil;
+    NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:&fileError][NSFileSize];
+    NSError *decodeError = nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    AVAudioPlayer *probe = size.unsignedLongLongValue > 44 ?
+        [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&decodeError] : nil;
+    if (probe.duration > 0) {
+        self.recordingReady = YES;
+        [self refresh:@"Đã lưu bản thu. Bấm Nghe lại."];
+        return;
+    }
+    if (attempts > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            [self waitForRecording:path attempts:attempts - 1];
+        });
+        return;
+    }
+    if (!size) {
+        [self refresh:[NSString stringWithFormat:@"Agora không lưu được file thu (iOS %ld).",
+            (long)fileError.code]];
+    } else if (!probe && decodeError) {
+        [self refresh:[NSString stringWithFormat:@"iOS không đọc được file thu (%@ %ld).",
+            decodeError.domain, (long)decodeError.code]];
+    } else {
+        [self refresh:@"Bản thu chưa có âm thanh. Kiểm tra mic đang bật trong cuộc gọi Agora."];
+    }
 }
 
 - (void)playRecording {
-    if (!self.recordPath || self.recordingEngine) return;
+    if (!self.recordingReady || !self.recordPath || self.recordingEngine) return;
     [self.player stop];
-    NSError *error;
+    NSError *error = nil;
     AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithContentsOfURL:
         [NSURL fileURLWithPath:self.recordPath] error:&error];
     self.player = player;
-    if (![player play]) [self refresh:@"Chưa phát được. Thử thu lại trong cuộc gọi Agora."];
+    if (!player) {
+        [self refresh:[NSString stringWithFormat:@"Không mở được bản thu (%@ %ld).",
+            error.domain, (long)error.code]];
+    } else if (![player prepareToPlay] || ![player play]) {
+        [self refresh:@"File thu đọc được, nhưng iOS không phát được lúc này. Thử nghe lại sau khi rời cuộc gọi."];
+    }
 }
 
 - (void)drag:(UIPanGestureRecognizer *)gesture {
@@ -340,7 +382,7 @@ static id CurrentEngine(void) {
     self.status.text = message ?: (CurrentEngine() ? nil : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
     self.status.hidden = self.status.text.length == 0;
     [self.recordButton setTitle:self.recordingEngine ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
-    self.playButton.enabled = self.recordPath != nil && self.recordingEngine == nil;
+    self.playButton.enabled = self.recordingReady && self.recordingEngine == nil;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == selected;
         UIButtonConfiguration *config = choice.configuration;
@@ -371,6 +413,7 @@ static id CurrentEngine(void) {
     self.player = nil;
     if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
     self.recordPath = nil;
+    self.recordingReady = NO;
     [self.overlay removeFromSuperview];
     self.choices = nil;
 }
