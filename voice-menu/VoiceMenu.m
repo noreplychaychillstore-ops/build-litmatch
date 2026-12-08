@@ -5,6 +5,7 @@
 #include <math.h>
 #import <string.h>
 #import "VoiceRoutes.h"
+#include "VoicePCM.h"
 #import "SeedVoiceClient.h"
 #include "VoicePreview.h"
 #include "ThreeFingerTap.h"
@@ -21,6 +22,8 @@
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
 @property(nonatomic, weak) UISegmentedControl *previewPreset;
+@property(nonatomic, weak) UISwitch *radioPreview;
+@property(nonatomic) BOOL playingRadio;
 @property(nonatomic, weak) UIButton *seedPairingButton;
 @property(nonatomic, weak) UITextField *seedPairingField;
 @property(nonatomic, strong) NSURLSessionDataTask *seedTask;
@@ -46,6 +49,7 @@
 - (void)attachWindow:(UIWindow *)window;
 - (void)background:(NSNotification *)notification;
 - (void)audioInterrupted:(NSNotification *)notification;
+- (void)voiceRouteActivated:(NSNotification *)notification;
 @end
 
 static const int LMPreviewRate = 48000;
@@ -78,6 +82,20 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
 #endif
     if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;
     return LMVoiceCheckWAV(samples, buffer.frameLength, rate);
+}
+
+static NSData *RadioPlaybackCopy(NSData *wav) {
+    // All preview paths produce a canonical mono PCM16 WAV.
+    if (wav.length <= 44 || (wav.length - 44) % 2) return nil;
+    const uint8_t *bytes = wav.bytes;
+    if (memcmp(bytes, "RIFF", 4) || memcmp(bytes + 8, "WAVEfmt ", 8) || memcmp(bytes + 36, "data", 4) ||
+        bytes[16] != 16 || bytes[20] != 1 || bytes[22] != 1 || bytes[34] != 16) return nil;
+    uint32_t rate = (uint32_t)bytes[24] | (uint32_t)bytes[25] << 8 |
+        (uint32_t)bytes[26] << 16 | (uint32_t)bytes[27] << 24;
+    if (rate < 8000 || rate > 48000) return nil;
+    NSMutableData *copy = [wav mutableCopy];
+    LMRenderRadioPreview((int16_t *)((uint8_t *)copy.mutableBytes + 44), (copy.length - 44) / 2, (int)rate);
+    return copy;
 }
 
 static UIColor *Accent(void) {
@@ -523,7 +541,19 @@ static BOOL IsBanner(UIView *view) {
     [pairingButton addTarget:self action:@selector(configureSeedVoice) forControlEvents:UIControlEventTouchUpInside];
     self.seedPairingButton = pairingButton;
 
-    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[previewPreset, previewButtons, pairingField, pairingButton]];
+    UILabel *radioLabel = [UILabel new];
+    radioLabel.text = @"Rè thử trên máy";
+    radioLabel.textColor = UIColor.whiteColor;
+    UISwitch *radio = [UISwitch new];
+    radio.onTintColor = Accent();
+    radio.accessibilityLabel = radioLabel.text;
+    [radio addTarget:self action:@selector(changeRadioPreview:) forControlEvents:UIControlEventValueChanged];
+    self.radioPreview = radio;
+    UIStackView *radioRow = [[UIStackView alloc] initWithArrangedSubviews:@[radioLabel, radio]];
+    radioRow.alignment = UIStackViewAlignmentCenter;
+    radioRow.spacing = 8;
+
+    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[previewPreset, previewButtons, radioRow, pairingField, pairingButton]];
     check.axis = UILayoutConstraintAxisVertical;
     check.spacing = 10;
     check.hidden = YES;
@@ -594,6 +624,16 @@ static BOOL IsBanner(UIView *view) {
     self.seedPairingField.hidden = YES;
     [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegmentIndex forKey:SeedPresetSetting];
     [self refresh:nil];
+}
+
+- (void)changeRadioPreview:(UISwitch *)sender {
+    [self stopPlayback];
+    if (sender.on && LMActiveVoiceRoute()) {
+        [sender setOn:NO animated:YES];
+        [self refresh:@"Rời phòng để nghe thử hiệu ứng rè."];
+    } else {
+        [self refresh:nil];
+    }
 }
 
 - (void)configureSeedVoice {
@@ -834,6 +874,11 @@ static BOOL IsBanner(UIView *view) {
 
 - (void)playRecording {
     if (!self.voiceCheck || self.recording || self.requestingMicrophone || self.pendingPreview) return;
+    BOOL radio = self.radioPreview.on;
+    if (radio && LMActiveVoiceRoute()) {
+        [self refresh:@"Rời phòng để nghe thử hiệu ứng rè."];
+        return;
+    }
     if (self.previewPreset.selectedSegmentIndex > 0 && LMActiveVoiceRoute()) {
         [self refresh:@"Kết thúc cuộc gọi để nghe bản thu Seed-VC."];
         return;
@@ -843,8 +888,10 @@ static BOOL IsBanner(UIView *view) {
         [self refresh:@"Không mở được âm thanh. Bấm Nghe lại để thử lại."];
         return;
     }
-    self.player = [[AVAudioPlayer alloc] initWithData:self.voiceCheck error:NULL];
+    NSData *playback = radio ? RadioPlaybackCopy(self.voiceCheck) : self.voiceCheck;
+    self.player = playback ? [[AVAudioPlayer alloc] initWithData:playback error:NULL] : nil;
     self.player.delegate = self;
+    self.playingRadio = radio && self.player != nil;
     if (![self.player play]) {
         [self stopPlayback];
         [self refresh:@"Không phát được bản thu. Bấm Nghe lại để thử lại."];
@@ -857,7 +904,14 @@ static BOOL IsBanner(UIView *view) {
     self.player.delegate = nil;
     [self.player stop];
     self.player = nil;
+    self.playingRadio = NO;
     [self restorePreviewSession];
+}
+
+- (void)voiceRouteActivated:(NSNotification *)notification {
+    if (self.playingRadio) [self stopPlayback];
+    [self.radioPreview setOn:NO animated:NO];
+    if (self.overlay && !self.presetRows.hidden) [self refresh:nil];
 }
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)success {
@@ -902,12 +956,17 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)refresh:(NSString *)message {
+    if (!message && self.presetRows && !self.presetRows.hidden) {
+        NSString *route = LMActiveVoiceRoute();
+        if (route) message = [NSString stringWithFormat:@"Đường mic trực tiếp · %@", route];
+    }
     self.status.text = message;
     self.status.hidden = self.status.text.length == 0;
     BOOL pending = self.requestingMicrophone || self.pendingPreview;
     self.recordButton.enabled = !pending;
     BOOL seed = self.previewPreset.selectedSegmentIndex > 0;
     self.previewPreset.enabled = !pending && !self.recording;
+    self.radioPreview.enabled = !pending && !self.recording;
     self.seedPairingButton.hidden = !seed;
     self.seedPairingButton.enabled = !pending && !self.recording;
     [self.seedPairingButton setTitle:self.seedPairingField.hidden ? @"Kết nối máy Seed-VC" : @"Lưu mã kết nối"
@@ -993,6 +1052,8 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
                 name:UIApplicationDidEnterBackgroundNotification object:nil];
             [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(audioInterrupted:)
                 name:AVAudioSessionInterruptionNotification object:AVAudioSession.sharedInstance];
+            [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(voiceRouteActivated:)
+                name:LMVoiceRouteActivatedNotification object:nil];
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if (![scene isKindOfClass:UIWindowScene.class]) continue;
                 for (UIWindow *window in ((UIWindowScene *)scene).windows)

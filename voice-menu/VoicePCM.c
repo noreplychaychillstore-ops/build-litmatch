@@ -15,6 +15,11 @@ static float sample_at(const float *ring, unsigned head, float delay) {
         (3.0f*(p1 - p2) + p3 - p0)));
 }
 
+float LMVoicePitchRatio(int mode) {
+    static const float ratios[] = {1.0f, 0.92f, 1.23f};
+    return mode >= 0 && mode <= 2 ? ratios[mode] : 1.0f;
+}
+
 void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
                     int rate, int channels, int mode) {
     if (!s || !pcm || rate < 8000 || rate > 48000 || channels < 1 || channels > 2 ||
@@ -27,7 +32,7 @@ void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
     }
     if (mode == 0) return;
 
-    const float ratio = mode == 2 ? 1.23f : 0.92f;
+    const float ratio = LMVoicePitchRatio(mode);
     const float span = rate * 0.033f;
     const float step = (1.0f - ratio) / span;
     const float smoothing = 1.0f - expf(-6.2831853f * 480.0f / rate);
@@ -52,5 +57,20 @@ void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
         s->phase += step;
         if (s->phase >= 1.0f) s->phase -= 1.0f;
         if (s->phase < 0.0f) s->phase += 1.0f;
+    }
+}
+
+// Offline listening effect. The outbound RTC callbacks never use this renderer.
+void LMRenderRadioPreview(int16_t *pcm, size_t frames, int rate) {
+    if (!pcm || rate < 8000 || rate > 48000) return;
+    const float bassStep = 1.0f - expf(-6.2831853f * 300.0f / rate);
+    const float bandStep = 1.0f - expf(-6.2831853f * 2900.0f / rate);
+    float bass = 0, band = 0;
+    for (size_t i = 0; i < frames; ++i) {
+        float in = pcm[i] / 32768.0f;
+        bass += bassStep * (in - bass);
+        band += bandStep * (in - bass - band);
+        float drive = 2.5f * band;
+        pcm[i] = (int16_t)(7200.0f * drive / (1.0f + fabsf(drive)));
     }
 }

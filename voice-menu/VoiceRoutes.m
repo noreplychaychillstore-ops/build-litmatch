@@ -3,12 +3,16 @@
 #import <objc/runtime.h>
 #import <os/lock.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <string.h>
+#include <time.h>
 
 // Objective-C encodings verified in the Litmatch 7.79.2 frameworks.
 @protocol LMAgoraEngine <NSObject>
 - (BOOL)setAudioDataFrame:(id)observer;
 - (id)agoraAudioFrameDelegate;
+- (int)setLocalVoicePitch:(double)pitch;
+- (NSInteger)getConnectionState;
 @end
 
 @protocol LMAgoraFrame
@@ -37,6 +41,11 @@
 - (void)setAudioFrameDelegate:(id)observer;
 - (int)setLocalProcessedAudioFrameDelegateFormat:(id)format;
 - (void)setVoiceChangerType:(NSInteger)value;
+- (id)getAudioEffectManager;
+@end
+
+@protocol LMTRTCVoiceEffect <NSObject>
+- (void)setVoiceChangerType:(NSInteger)value;
 @end
 
 @protocol LMTRTCFormat <NSObject>
@@ -53,9 +62,13 @@
 typedef NS_ENUM(int, LMRoute) { LMNoRoute, LMAgoraRoute, LMTRTCRoute };
 static _Atomic(int) voiceMode;
 static _Atomic(uint64_t) lastFrame[3];
+NSNotificationName const LMVoiceRouteActivatedNotification = @"LMVoiceRouteActivated";
+// SDK handles and effect selections are updated on the main queue.
+static __weak id<LMAgoraEngine> activeAgora;
+static __weak id<LMAgoraEngine> agoraPitchOwner;
 static __weak id<LMTRTCCloud> activeTRTC;
-static BOOL activeTRTCMic; // Main queue only.
-static NSUInteger trtcSession; // Main queue only.
+static __weak id<LMTRTCVoiceEffect> trtcEffectOwner;
+static BOOL activeTRTCMic;
 static const char agoraObserverKey, trtcObserverKey, trtcDelegateKey;
 static os_unfair_lock dspLock = OS_UNFAIR_LOCK_INIT;
 static LMVoiceDSP agoraDSP;
@@ -69,7 +82,14 @@ static int captureRate;
 static LMRoute captureRoute;
 
 static uint64_t NowMs(void) {
-    return (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000);
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static Method FindMethod(Class cls, SEL sel, const char *types) {
+    Method method = class_getInstanceMethod(cls, sel);
+    return method && strcmp(method_getTypeEncoding(method), types) == 0 ? method : NULL;
 }
 
 static LMRoute CurrentRoute(void) {
@@ -84,8 +104,14 @@ NSString *LMActiveVoiceRoute(void) {
     switch (CurrentRoute()) {
         case LMAgoraRoute: return @"Agora";
         case LMTRTCRoute: return @"Tencent TRTC";
-        default: return nil;
+        default: break;
     }
+    if (activeTRTCMic && activeTRTC) return @"Tencent TRTC";
+    id<LMAgoraEngine> engine = activeAgora;
+    // AgoraConnectionStateConnected in AgoraRtcKit 3.7.3.
+    if (FindMethod(object_getClass(engine), @selector(getConnectionState), "q16@0:8") &&
+        [engine getConnectionState] == 3) return @"Agora";
+    return nil;
 }
 
 static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int rate, int channels) {
@@ -155,6 +181,7 @@ NSData *LMEndVoiceCheck(void) {
 
 @interface LMAgoraObserver : NSObject
 @property(nonatomic, strong) id params;
+@property(atomic) BOOL usesSDKPitch;
 @end
 
 @implementation LMAgoraObserver
@@ -182,7 +209,8 @@ NSData *LMEndVoiceCheck(void) {
     if (!pcm || [frame bytesPerSample] != 2 || frames <= 0 || frames > 4800 ||
         channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return YES;
     if (os_unfair_lock_trylock(&dspLock)) {
-        LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, atomic_load(&voiceMode));
+        int mode = self.usesSDKPitch ? 0 : atomic_load(&voiceMode);
+        LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, mode);
         os_unfair_lock_unlock(&dspLock);
     }
     ReceivePCM(LMAgoraRoute, pcm, (size_t)frames, (int)rate, (int)channels);
@@ -247,24 +275,59 @@ static void ResetAgora(void) {
     atomic_store(&lastFrame[LMAgoraRoute], 0);
 }
 
+static void ApplyAgora(void) {
+    id<LMAgoraEngine> engine = activeAgora;
+    if (!engine) return;
+    LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
+    int mode = atomic_load(&voiceMode);
+    if ((!mode && agoraPitchOwner != engine) ||
+        !FindMethod(object_getClass(engine), @selector(setLocalVoicePitch:), "i24@0:8d16")) {
+        observer.usesSDKPitch = NO;
+        return;
+    }
+    observer.usesSDKPitch = YES;
+    if ([engine setLocalVoicePitch:LMVoicePitchRatio(mode)] == 0) {
+        agoraPitchOwner = mode ? engine : nil;
+    } else if (agoraPitchOwner == engine && [engine setLocalVoicePitch:1.0] == 0) {
+        agoraPitchOwner = nil;
+    }
+    observer.usesSDKPitch = agoraPitchOwner == engine;
+}
+
+static void AgoraReady(id<LMAgoraEngine> engine) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        activeAgora = engine;
+        ApplyAgora();
+        [NSNotificationCenter.defaultCenter postNotificationName:LMVoiceRouteActivatedNotification object:nil];
+    });
+}
+
 static void ApplyTRTC(void) {
     id<LMTRTCCloud> cloud = activeTRTC;
-    if (activeTRTCMic && [cloud respondsToSelector:@selector(setVoiceChangerType:)]) {
+    if (!activeTRTCMic || !cloud) return;
+    id<LMTRTCVoiceEffect> target = nil;
+    if (FindMethod(object_getClass(cloud), @selector(getAudioEffectManager), "@16@0:8")) {
+        target = [cloud getAudioEffectManager];
+    }
+    SEL change = @selector(setVoiceChangerType:);
+    if (!FindMethod(object_getClass(target), change, "v24@0:8q16")) target = (id<LMTRTCVoiceEffect>)cloud;
+    if (!FindMethod(object_getClass(target), change, "v24@0:8q16")) target = nil;
+
+    LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+    observer.processFrames = !target && observer.supportsProcessing;
+    int mode = atomic_load(&voiceMode);
+    if (target && (mode || trtcEffectOwner == target)) {
         static const NSInteger modes[] = {0, 3, 2}; // TXVoiceChangeType: off, uncle, girl.
-        LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
-        [cloud setVoiceChangerType:observer.processFrames ? 0 : modes[atomic_load(&voiceMode)]];
+        [target setVoiceChangerType:modes[mode]];
+        trtcEffectOwner = mode ? target : nil;
     }
 }
 
 void LMSelectVoice(NSUInteger voice) {
     if (voice > 2) return;
     atomic_store(&voiceMode, (int)voice);
+    ApplyAgora();
     ApplyTRTC();
-}
-
-static Method FindMethod(Class cls, SEL sel, const char *types) {
-    Method method = class_getInstanceMethod(cls, sel);
-    return method && strcmp(method_getTypeEncoding(method), types) == 0 ? method : NULL;
 }
 
 static void InstallAgora(void) {
@@ -284,8 +347,10 @@ static void InstallAgora(void) {
             id info, NSUInteger uid, id options, id complete) {
             ResetAgora();
             AttachAgora(engine);
-            return ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
+            int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
                 engine, join, token, channel, info, uid, options, complete);
+            if (result == 0) AgoraReady(engine);
+            return result;
         }));
     }
     if (legacyMethod) {
@@ -294,8 +359,10 @@ static void InstallAgora(void) {
             id info, NSUInteger uid, id complete) {
             ResetAgora();
             AttachAgora(engine);
-            return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
+            int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, legacy, token, channel, info, uid, complete);
+            if (result == 0) AgoraReady(engine);
+            return result;
         }));
     }
     if (optionsMethod) {
@@ -304,8 +371,30 @@ static void InstallAgora(void) {
             id info, NSUInteger uid, id options) {
             ResetAgora();
             AttachAgora(engine);
-            return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
+            int result = ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, optionsOnly, token, channel, info, uid, options);
+            if (result == 0) AgoraReady(engine);
+            return result;
+        }));
+    }
+    SEL role = NSSelectorFromString(@"setClientRole:");
+    method = FindMethod(cls, role, "i24@0:8q16");
+    if (method) {
+        IMP prior = method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^int(id engine, NSInteger value) {
+            int result = ((int (*)(id, SEL, NSInteger))prior)(engine, role, value);
+            if (result == 0) AgoraReady(engine);
+            return result;
+        }));
+    }
+    SEL mute = NSSelectorFromString(@"muteLocalAudioStream:");
+    method = FindMethod(cls, mute, "i20@0:8B16");
+    if (method) {
+        IMP prior = method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^int(id engine, bool muted) {
+            int result = ((int (*)(id, SEL, bool))prior)(engine, mute, muted);
+            if (result == 0 && !muted) AgoraReady(engine);
+            return result;
         }));
     }
     SEL leave = NSSelectorFromString(@"leaveChannel:");
@@ -314,7 +403,17 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id complete) {
             int result = ((int (*)(id, SEL, id))prior)(engine, leave, complete);
-            if (result == 0) ResetAgora();
+            if (result == 0) {
+                ResetAgora();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (activeAgora == engine) activeAgora = nil;
+                    if (agoraPitchOwner == engine && [(id<LMAgoraEngine>)engine setLocalVoicePitch:1.0] == 0) {
+                        agoraPitchOwner = nil;
+                        LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
+                        observer.usesSDKPitch = NO;
+                    }
+                });
+            }
             return result;
         }));
     }
@@ -327,19 +426,8 @@ static void TRTCStarted(id cloud) {
         if (activeTRTC == cloud && activeTRTCMic) return;
         activeTRTC = cloud;
         activeTRTCMic = YES;
-        LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
-        observer.processFrames = observer.supportsProcessing;
         ApplyTRTC();
-        NSUInteger session = ++trtcSession;
-        if (!observer.processFrames) return;
-        uint64_t started = NowMs();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (session == trtcSession && activeTRTC == cloud && activeTRTCMic &&
-                atomic_load(&lastFrame[LMTRTCRoute]) < started) {
-                observer.processFrames = NO;
-                ApplyTRTC();
-            }
-        });
+        [NSNotificationCenter.defaultCenter postNotificationName:LMVoiceRouteActivatedNotification object:nil];
     });
 }
 
@@ -415,7 +503,9 @@ static void InstallTRTC(void) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (activeTRTC == cloud) {
                     activeTRTCMic = NO;
-                    trtcSession++;
+                    [trtcEffectOwner setVoiceChangerType:0];
+                    trtcEffectOwner = nil;
+                    activeTRTC = nil;
                     LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
                     observer.processFrames = NO;
                     os_unfair_lock_lock(&trtcDSPLock);
