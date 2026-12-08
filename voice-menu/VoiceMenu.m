@@ -5,9 +5,10 @@
 #include <math.h>
 #import <string.h>
 #import "VoiceRoutes.h"
+#include "VoicePCM.h"
 #include "ThreeFingerTap.h"
 
-@interface VoiceMenu : NSObject
+@interface VoiceMenu : NSObject <AVAudioRecorderDelegate, AVAudioPlayerDelegate>
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UILabel *status;
 @property(nonatomic, weak) UIStackView *checkPanel;
@@ -16,11 +17,17 @@
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
 @property(nonatomic, strong) NSData *voiceCheck;
-@property(nonatomic, copy) NSString *voiceCheckSource;
+@property(nonatomic) BOOL localVoiceCheck;
 @property(nonatomic) BOOL recording;
+@property(nonatomic) BOOL requestingMicrophone;
 @property(nonatomic) NSUInteger selectedVoice;
+@property(nonatomic, strong) AVAudioRecorder *recorder;
 @property(nonatomic, strong) AVAudioPlayer *player;
 @property(nonatomic, strong) NSTimer *recordTimer;
+@property(nonatomic, copy) AVAudioSessionCategory previousAudioCategory;
+@property(nonatomic, copy) AVAudioSessionMode previousAudioMode;
+@property(nonatomic) AVAudioSessionRouteSharingPolicy previousAudioPolicy;
+@property(nonatomic) AVAudioSessionCategoryOptions previousAudioOptions;
 @property(nonatomic, weak) UIStackView *presetRows;
 @property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
@@ -29,7 +36,28 @@
 - (void)showInWindow:(UIWindow *)window;
 - (void)attachWindow:(UIWindow *)window;
 - (void)background:(NSNotification *)notification;
+- (void)audioInterrupted:(NSNotification *)notification;
 @end
+
+static const int LMPreviewRate = 48000;
+static const NSTimeInterval LMVoiceCheckDuration = 10;
+static const AVAudioSessionCategoryOptions LMPreviewAudioOptions =
+    AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionMixWithOthers;
+
+static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
+    AVAudioFile *file = [[AVAudioFile alloc] initForReading:url
+        commonFormat:AVAudioPCMFormatInt16 interleaved:NO error:NULL];
+    int rate = (int)file.processingFormat.sampleRate;
+    if (file.length <= 0 || rate < 8000 || rate > 48000 || file.processingFormat.channelCount != 1) return nil;
+    AVAudioFramePosition frames = MIN(file.length, (AVAudioFramePosition)(rate * LMVoiceCheckDuration));
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat
+        frameCapacity:(AVAudioFrameCount)frames];
+    if (!buffer || ![file readIntoBuffer:buffer error:NULL] || !buffer.int16ChannelData) return nil;
+    int16_t *samples = buffer.int16ChannelData[0];
+    LMVoiceDSP preview = {0};
+    LMProcessVoice(&preview, samples, buffer.frameLength, rate, 1, (int)voice);
+    return LMVoiceCheckWAV(samples, buffer.frameLength, rate);
+}
 
 static UIColor *Accent(void) {
     return [UIColor colorWithRed:0.23 green:0.91 blue:0.96 alpha:1];
@@ -502,8 +530,70 @@ static BOOL IsBanner(UIView *view) {
     self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
     if (self.checkPanel.hidden) {
         [self stopRecording];
-        [self.player stop];
+        [self stopPlayback];
     }
+    [self refresh:nil];
+}
+
+- (BOOL)preparePreviewSession {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if (!self.previousAudioCategory) {
+        AVAudioSessionCategory category = session.category;
+        AVAudioSessionMode mode = session.mode;
+        AVAudioSessionRouteSharingPolicy policy = session.routeSharingPolicy;
+        AVAudioSessionCategoryOptions options = session.categoryOptions;
+        if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault
+            options:LMPreviewAudioOptions error:NULL]) return NO;
+        self.previousAudioCategory = category;
+        self.previousAudioMode = mode;
+        self.previousAudioPolicy = policy;
+        self.previousAudioOptions = options;
+    }
+    if ([session setActive:YES error:NULL]) return YES;
+    [self restorePreviewSession];
+    return NO;
+}
+
+- (void)restorePreviewSession {
+    if (!self.previousAudioCategory) return;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    // Leave later changes to the host app's shared audio session in place.
+    if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord] &&
+        [session.mode isEqualToString:AVAudioSessionModeDefault] &&
+        session.routeSharingPolicy == AVAudioSessionRouteSharingPolicyDefault &&
+        session.categoryOptions == LMPreviewAudioOptions) {
+        [session setCategory:self.previousAudioCategory mode:self.previousAudioMode
+            routeSharingPolicy:self.previousAudioPolicy options:self.previousAudioOptions error:NULL];
+    }
+    self.previousAudioCategory = nil;
+    self.previousAudioMode = nil;
+}
+
+- (void)startLocalRecording {
+    if (![self preparePreviewSession] || !AVAudioSession.sharedInstance.inputAvailable) {
+        [self restorePreviewSession];
+        [self refresh:@"Không mở được mic. Thử lại sau khi âm thanh khác đã dừng."];
+        return;
+    }
+    NSString *filename = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"wav"];
+    NSURL *url = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:filename];
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @(LMPreviewRate),
+        AVNumberOfChannelsKey: @1, AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO, AVLinearPCMIsBigEndianKey: @NO,
+    };
+    AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:NULL];
+    recorder.delegate = self;
+    if (![recorder recordForDuration:LMVoiceCheckDuration]) {
+        [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+        [self restorePreviewSession];
+        [self refresh:@"Không bắt đầu được bản thu. Bấm Thu thử để thử lại."];
+        return;
+    }
+    self.recorder = recorder;
+    self.localVoiceCheck = YES;
+    self.recording = YES;
+    self.voiceCheck = nil;
     [self refresh:nil];
 }
 
@@ -512,53 +602,134 @@ static BOOL IsBanner(UIView *view) {
         [self stopRecording];
         return;
     }
-    [self.player stop];
-    self.player = nil;
+    if (self.requestingMicrophone) return;
+    [self stopPlayback];
+    if (!LMActiveVoiceRoute()) {
+        NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+        if (![usage isKindOfClass:NSString.class] || usage.length == 0) {
+            [self refresh:@"Bản cài này thiếu cấu hình quyền mic."];
+            return;
+        }
+        self.requestingMicrophone = YES;
+        [self refresh:nil];
+        __weak UIView *requestedOverlay = self.overlay;
+        void (^completion)(BOOL) = ^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.requestingMicrophone = NO;
+                if (!requestedOverlay.window || self.overlay != requestedOverlay || self.checkPanel.hidden) {
+                    [self refresh:nil];
+                } else if (granted) {
+                    [self startLocalRecording];
+                } else {
+                    [self refresh:@"Bật quyền Micrô cho Litmatch trong Cài đặt."];
+                }
+            });
+        };
+        if (@available(iOS 17.0, *)) {
+            [AVAudioApplication requestRecordPermissionWithCompletionHandler:completion];
+        } else {
+            [AVAudioSession.sharedInstance requestRecordPermission:completion];
+        }
+        return;
+    }
     self.voiceCheck = nil;
-    self.voiceCheckSource = nil;
+    self.localVoiceCheck = NO;
     LMBeginVoiceCheck();
     self.recording = YES;
     __weak VoiceMenu *weakSelf = self;
-    self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
+    self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:LMVoiceCheckDuration repeats:NO block:^(NSTimer *timer) {
         [weakSelf stopRecording];
     }];
-    NSString *source = LMActiveVoiceRoute();
-    [self refresh:source ? [@"Đang thu mic qua " stringByAppendingString:source]
-                         : @"Đang chờ mẫu mic. Vào cuộc gọi và bật mic."];
+    [self refresh:nil];
 }
 
 - (void)stopRecording {
     if (!self.recording) return;
+    if (self.recorder) {
+        [self finishLocalRecording:self.recorder successfully:YES];
+        return;
+    }
     self.recording = NO;
     [self.recordTimer invalidate];
     self.recordTimer = nil;
-    self.voiceCheckSource = LMVoiceCheckSource();
     self.voiceCheck = LMEndVoiceCheck();
+    [self finishVoiceCheck:@"Bản thu trống. Bật mic trong cuộc gọi rồi thử lại."];
+}
+
+- (void)finishLocalRecording:(AVAudioRecorder *)recorder successfully:(BOOL)success {
+    if (self.recorder != recorder) return;
+    self.recorder = nil;
+    self.recording = NO;
+    recorder.delegate = nil;
+    [recorder stop];
+    self.voiceCheck = success ? ReadMicPreview(recorder.url, self.selectedVoice) : nil;
+    [NSFileManager.defaultManager removeItemAtURL:recorder.url error:NULL];
+    [self finishVoiceCheck:success ? @"Bản thu trống. Bấm Thu thử và nói vài giây."
+                                   : @"Bản thu bị gián đoạn. Bấm Thu thử để thử lại."];
+}
+
+- (void)audioRecorderDidFinishRecording:(AVAudioRecorder *)recorder successfully:(BOOL)success {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self finishLocalRecording:recorder successfully:success]; });
+}
+
+- (void)audioRecorderEncodeErrorDidOccur:(AVAudioRecorder *)recorder error:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self finishLocalRecording:recorder successfully:NO]; });
+}
+
+- (void)finishVoiceCheck:(NSString *)emptyMessage {
     if (!self.voiceCheck) {
-        NSString *route = LMActiveVoiceRoute();
-        [self refresh:route ? [NSString stringWithFormat:@"%@ có mẫu mic, nhưng bản thu trống. Bấm Thu thử và đợi vài giây trước khi dừng.", route]
-                            : @"Không có mẫu mic từ Agora hoặc TRTC. Vào lại cuộc gọi và bật mic."];
+        [self restorePreviewSession];
+        [self refresh:emptyMessage];
     } else if (self.overlay && !self.checkPanel.hidden) {
         [self playRecording];
     } else {
+        [self restorePreviewSession];
         [self refresh:nil];
     }
 }
 
 - (void)playRecording {
-    if (!self.voiceCheck || self.recording) return;
+    if (!self.voiceCheck || self.recording || self.requestingMicrophone) return;
     [self.player stop];
-    NSError *error = nil;
-    self.player = [[AVAudioPlayer alloc] initWithData:self.voiceCheck error:&error];
-    if (!self.player) {
-        [self refresh:[NSString stringWithFormat:@"Không đọc được bản thu (%@ %ld).",
-            error.domain, (long)error.code]];
-    } else if (![self.player play]) {
-        [self refresh:@"iOS chưa phát được trong cuộc gọi. Rời cuộc gọi rồi bấm Nghe lại."];
-    } else {
-        NSString *route = self.voiceCheckSource ?: @"mic";
-        [self refresh:[NSString stringWithFormat:@"Đang phát %.1f giây từ %@.", self.player.duration, route]];
+    if (self.localVoiceCheck && !LMActiveVoiceRoute() && ![self preparePreviewSession]) {
+        [self refresh:@"Không mở được âm thanh. Bấm Nghe lại để thử lại."];
+        return;
     }
+    self.player = [[AVAudioPlayer alloc] initWithData:self.voiceCheck error:NULL];
+    self.player.delegate = self;
+    if (![self.player play]) {
+        [self stopPlayback];
+        [self refresh:@"Không phát được bản thu. Bấm Nghe lại để thử lại."];
+    } else {
+        [self refresh:nil];
+    }
+}
+
+- (void)stopPlayback {
+    self.player.delegate = nil;
+    [self.player stop];
+    self.player = nil;
+    [self restorePreviewSession];
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)success {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.player != player) return;
+        [self stopPlayback];
+        [self refresh:success ? nil : @"Không phát hết bản thu. Bấm Nghe lại để thử lại."];
+    });
+}
+
+- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+    [self audioPlayerDidFinishPlaying:player successfully:NO];
+}
+
+- (void)audioInterrupted:(NSNotification *)notification {
+    if ([notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] != AVAudioSessionInterruptionTypeBegan) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.recorder) [self finishLocalRecording:self.recorder successfully:NO];
+        if (self.player) [self stopPlayback];
+    });
 }
 
 - (void)drag:(UIPanGestureRecognizer *)gesture {
@@ -579,11 +750,12 @@ static BOOL IsBanner(UIView *view) {
 - (void)refresh:(NSString *)message {
     self.status.text = message;
     self.status.hidden = self.status.text.length == 0;
+    self.recordButton.enabled = !self.requestingMicrophone;
     UIButtonConfiguration *recordStyle = self.recordButton.configuration;
     recordStyle.title = self.recording ? @"Dừng thu" : @"Thu thử";
     recordStyle.image = [UIImage systemImageNamed:self.recording ? @"stop.fill" : @"mic.fill"];
     self.recordButton.configuration = recordStyle;
-    self.playButton.enabled = self.voiceCheck != nil && !self.recording;
+    self.playButton.enabled = self.voiceCheck != nil && !self.recording && !self.requestingMicrophone;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == self.selectedVoice;
         UIButtonConfiguration *config = choice.configuration;
@@ -606,10 +778,8 @@ static BOOL IsBanner(UIView *view) {
 - (void)close {
     self.checkPanel.hidden = YES;
     [self stopRecording];
-    [self.player stop];
-    self.player = nil;
+    [self stopPlayback];
     self.voiceCheck = nil;
-    self.voiceCheckSource = nil;
     [self.overlay removeFromSuperview];
     self.choices = nil;
 }
@@ -657,6 +827,8 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
                 name:UIWindowDidBecomeKeyNotification object:nil];
             [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(background:)
                 name:UIApplicationDidEnterBackgroundNotification object:nil];
+            [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(audioInterrupted:)
+                name:AVAudioSessionInterruptionNotification object:AVAudioSession.sharedInstance];
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if (![scene isKindOfClass:UIWindowScene.class]) continue;
                 for (UIWindow *window in ((UIWindowScene *)scene).windows)

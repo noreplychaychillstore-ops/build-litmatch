@@ -4,5 +4,5 @@ void LMInstallVoiceHooks(void);
 void LMSelectVoice(NSUInteger voice);
 NSString *LMActiveVoiceRoute(void);
 void LMBeginVoiceCheck(void);
-NSString *LMVoiceCheckSource(void);
 NSData *LMEndVoiceCheck(void);
+NSData *LMVoiceCheckWAV(const int16_t *pcm, size_t frames, int rate);

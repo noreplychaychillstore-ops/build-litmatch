@@ -88,13 +88,6 @@ NSString *LMActiveVoiceRoute(void) {
     }
 }
 
-NSString *LMVoiceCheckSource(void) {
-    os_unfair_lock_lock(&captureLock);
-    LMRoute source = captured ? captureRoute : LMNoRoute;
-    os_unfair_lock_unlock(&captureLock);
-    return source == LMAgoraRoute ? @"Agora" : source == LMTRTCRoute ? @"Tencent TRTC" : nil;
-}
-
 static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int rate, int channels) {
     atomic_store(&lastFrame[source], NowMs());
     if (!os_unfair_lock_trylock(&captureLock)) return;
@@ -129,30 +122,32 @@ static void WriteLE(uint8_t *out, uint32_t data, size_t len) {
     for (size_t b = 0; b < len; b++) out[b] = (uint8_t)(data >> (b * 8));
 }
 
-NSData *LMEndVoiceCheck(void) {
-    os_unfair_lock_lock(&captureLock);
-    checking = NO;
-    if (!captured) {
-        os_unfair_lock_unlock(&captureLock);
-        return nil;
-    }
+NSData *LMVoiceCheckWAV(const int16_t *pcm, size_t frames, int rate) {
+    if (!pcm || !frames || rate < 8000 || rate > 48000 || frames > (size_t)rate * 10) return nil;
     uint8_t header[44] = {0};
-    uint32_t bytes = (uint32_t)(captured * sizeof(int16_t));
+    uint32_t bytes = (uint32_t)(frames * sizeof *pcm);
     memcpy(header, "RIFF", 4);
     WriteLE(header + 4, bytes + 36, 4);
     memcpy(header + 8, "WAVEfmt ", 8);
     WriteLE(header + 16, 16, 4);
     WriteLE(header + 20, 1, 2);
     WriteLE(header + 22, 1, 2);
-    WriteLE(header + 24, (uint32_t)captureRate, 4);
-    WriteLE(header + 28, (uint32_t)captureRate * 2, 4);
+    WriteLE(header + 24, (uint32_t)rate, 4);
+    WriteLE(header + 28, (uint32_t)rate * 2, 4);
     WriteLE(header + 32, 2, 2);
     WriteLE(header + 34, 16, 2);
     memcpy(header + 36, "data", 4);
     WriteLE(header + 40, bytes, 4);
     NSMutableData *wav = [NSMutableData dataWithCapacity:sizeof header + bytes];
     [wav appendBytes:header length:sizeof header];
-    [wav appendBytes:capturePCM length:bytes];
+    [wav appendBytes:pcm length:bytes];
+    return wav;
+}
+
+NSData *LMEndVoiceCheck(void) {
+    os_unfair_lock_lock(&captureLock);
+    checking = NO;
+    NSData *wav = LMVoiceCheckWAV(capturePCM, captured, captureRate);
     captured = 0;
     os_unfair_lock_unlock(&captureLock);
     return wav;
