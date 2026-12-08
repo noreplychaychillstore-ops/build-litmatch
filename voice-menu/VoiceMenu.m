@@ -305,7 +305,7 @@ static BOOL IsBanner(UIView *view) {
     info.numberOfLines = 0;
     info.textColor = UIColor.whiteColor;
     info.font = [UIFont systemFontOfSize:14];
-    info.text = @"Chọn giọng, vào cuộc gọi Agora rồi thu tối đa 10 giây. Bản ghi chỉ có mic của bạn.";
+    info.text = @"Chọn giọng rồi thu tối đa 10 giây trong cuộc gọi Agora. Bản thu mic của bạn sẽ tự phát khi lưu xong.";
     UIButton *record = [UIButton buttonWithType:UIButtonTypeSystem];
     [record setTitle:@"Thu thử" forState:UIControlStateNormal];
     [record addTarget:self action:@selector(toggleRecording) forControlEvents:UIControlEventTouchUpInside];
@@ -466,7 +466,11 @@ static BOOL IsBanner(UIView *view) {
         [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&decodeError] : nil;
     if (probe.duration > 0) {
         self.recordingReady = YES;
-        [self refresh:@"Đã lưu bản thu. Bấm Nghe lại."];
+        if (self.overlay && self.checkPanel && !self.checkPanel.hidden) {
+            [self playRecording];
+        } else {
+            [self refresh:@"Đã lưu bản thu. Bấm Nghe lại."];
+        }
         return;
     }
     if (attempts > 0) {
@@ -499,6 +503,8 @@ static BOOL IsBanner(UIView *view) {
             error.domain, (long)error.code]];
     } else if (![player prepareToPlay] || ![player play]) {
         [self refresh:@"File thu đọc được, nhưng iOS không phát được lúc này. Thử nghe lại sau khi rời cuộc gọi."];
+    } else {
+        [self refresh:@"Đang phát bản thu. Bấm Nghe lại để phát từ đầu."];
     }
 }
 
