@@ -327,11 +327,10 @@ static BOOL IsBanner(UIView *view) {
     [window addSubview:overlay];
     self.overlay = overlay;
 
-    UIButton *backdrop = [[UIButton alloc] initWithFrame:overlay.bounds];
+    UIView *backdrop = [[UIView alloc] initWithFrame:overlay.bounds];
     backdrop.autoresizingMask = overlay.autoresizingMask;
     backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
     backdrop.isAccessibilityElement = NO;
-    [backdrop addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
     [overlay addSubview:backdrop];
 
     UIStackView *card = [UIStackView new];
