@@ -62,11 +62,8 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
     if (voice == 2) {
         NSError *error = nil;
         NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
-        if (!audio) {
-            if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
-            return nil;
-        }
-        return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
+        if (audio) return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
+        if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
     }
 #endif
     if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;

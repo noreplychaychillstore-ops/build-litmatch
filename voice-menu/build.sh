@@ -7,7 +7,7 @@ case "${1:-menu}" in
   menu) set -- Menu.m; output=LitmatchMenu.dylib ;;
   voice)
     # Vendored Signalsmith Stretch 1.4.0 and Signalsmith Linear 0.6.4 (MIT).
-    set -- VoiceMenu.m VoiceRoutes.m VoicePCM.c VoicePreview.cpp \
+    set -- VoiceMenu.m VoiceRoutes.m VoicePCM.c VoicePreview.cpp VoiceLive.cpp \
       -O2 -Ithird_party -Ithird_party/signalsmith-stretch -lc++
     if [ -n "$assets" ]; then
       test -s "$assets"

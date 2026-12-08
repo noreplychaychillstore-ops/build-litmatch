@@ -1,4 +1,5 @@
 #import "VoiceRoutes.h"
+#include "VoiceLive.h"
 #include "VoicePCM.h"
 #import <objc/runtime.h>
 #import <os/lock.h>
@@ -153,8 +154,19 @@ NSData *LMEndVoiceCheck(void) {
     return wav;
 }
 
+static void ProcessOutgoingVoice(LMFemaleVoice *female, LMVoiceDSP *fallback, int16_t *pcm,
+                                 size_t frames, int rate, int channels, int mode) {
+    if (mode == 2) {
+        if (LMProcessFemaleVoice(female, pcm, frames, rate, channels)) return;
+    } else {
+        LMResetFemaleVoice(female);
+    }
+    LMProcessVoice(fallback, pcm, frames, rate, channels, mode);
+}
+
 @interface LMAgoraObserver : NSObject
 @property(nonatomic, strong) id params;
+@property(nonatomic, readonly) LMFemaleVoice *femaleVoice;
 @end
 
 @implementation LMAgoraObserver
@@ -170,8 +182,10 @@ NSData *LMEndVoiceCheck(void) {
     [params setMode:2]; // AgoraAudioRawFrameOperationModeReadWrite.
     [params setSamplesPerCall:480];
     self.params = params;
+    _femaleVoice = LMCreateFemaleVoice();
     return self;
 }
+- (void)dealloc { LMDestroyFemaleVoice(_femaleVoice); }
 - (NSUInteger)getObservedAudioFramePosition { return 1u << 1; } // Local recording only.
 - (id)getRecordAudioParams { return self.params; }
 - (BOOL)onRecordAudioFrame:(id<LMAgoraFrame>)frame {
@@ -182,7 +196,8 @@ NSData *LMEndVoiceCheck(void) {
     if (!pcm || [frame bytesPerSample] != 2 || frames <= 0 || frames > 4800 ||
         channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return YES;
     if (os_unfair_lock_trylock(&dspLock)) {
-        LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, atomic_load(&voiceMode));
+        ProcessOutgoingVoice(self.femaleVoice, &agoraDSP, pcm, (size_t)frames, (int)rate,
+                             (int)channels, atomic_load(&voiceMode));
         os_unfair_lock_unlock(&dspLock);
     }
     ReceivePCM(LMAgoraRoute, pcm, (size_t)frames, (int)rate, (int)channels);
@@ -194,9 +209,15 @@ NSData *LMEndVoiceCheck(void) {
 @property(nonatomic, weak) id<LMTRTCFrameDelegate> upstream;
 @property(atomic) BOOL processFrames;
 @property(nonatomic) BOOL supportsProcessing;
+@property(nonatomic, readonly) LMFemaleVoice *femaleVoice;
 @end
 
 @implementation LMTRTCObserver
+- (instancetype)init {
+    if ((self = [super init])) _femaleVoice = LMCreateFemaleVoice();
+    return self;
+}
+- (void)dealloc { LMDestroyFemaleVoice(_femaleVoice); }
 - (BOOL)respondsToSelector:(SEL)selector {
     return [super respondsToSelector:selector] || [self.upstream respondsToSelector:selector];
 }
@@ -217,11 +238,13 @@ NSData *LMEndVoiceCheck(void) {
     if (self.processFrames && os_unfair_lock_trylock(&trtcDSPLock)) {
         if (mode) {
             NSMutableData *adjusted = [data mutableCopy];
-            LMProcessVoice(&trtcDSP, adjusted.mutableBytes, data.length / stride, (int)rate, channels, mode);
+            ProcessOutgoingVoice(self.femaleVoice, &trtcDSP, adjusted.mutableBytes, data.length / stride,
+                                 (int)rate, channels, mode);
             [frame setData:adjusted];
             data = adjusted;
         } else {
             trtcDSP.mode = 0;
+            LMResetFemaleVoice(self.femaleVoice);
         }
         os_unfair_lock_unlock(&trtcDSPLock);
     }
@@ -240,8 +263,10 @@ static void AttachAgora(id<LMAgoraEngine> engine) {
     }
 }
 
-static void ResetAgora(void) {
+static void ResetAgora(id engine) {
     os_unfair_lock_lock(&dspLock);
+    LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
+    LMResetFemaleVoice(observer.femaleVoice);
     memset(&agoraDSP, 0, sizeof agoraDSP);
     os_unfair_lock_unlock(&dspLock);
     atomic_store(&lastFrame[LMAgoraRoute], 0);
@@ -282,7 +307,7 @@ static void InstallAgora(void) {
         IMP original = method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id options, id complete) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             return ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
                 engine, join, token, channel, info, uid, options, complete);
@@ -292,7 +317,7 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(legacyMethod);
         method_setImplementation(legacyMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id complete) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, legacy, token, channel, info, uid, complete);
@@ -302,7 +327,7 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(optionsMethod);
         method_setImplementation(optionsMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id options) {
-            ResetAgora();
+            ResetAgora(engine);
             AttachAgora(engine);
             return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, optionsOnly, token, channel, info, uid, options);
@@ -314,7 +339,7 @@ static void InstallAgora(void) {
         IMP prior = method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id complete) {
             int result = ((int (*)(id, SEL, id))prior)(engine, leave, complete);
-            if (result == 0) ResetAgora();
+            if (result == 0) ResetAgora(engine);
             return result;
         }));
     }
@@ -419,6 +444,7 @@ static void InstallTRTC(void) {
                     LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
                     observer.processFrames = NO;
                     os_unfair_lock_lock(&trtcDSPLock);
+                    LMResetFemaleVoice(observer.femaleVoice);
                     memset(&trtcDSP, 0, sizeof trtcDSP);
                     os_unfair_lock_unlock(&trtcDSPLock);
                     atomic_store(&lastFrame[LMTRTCRoute], 0);
