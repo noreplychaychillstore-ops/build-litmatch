@@ -142,7 +142,8 @@ static id CurrentEngine(void) {
     ]];
 
     UILabel *title = [UILabel new];
-    title.text = @"Đổi giọng";
+    title.text = @"30x10th Fake giọng Litmatch";
+    title.numberOfLines = 0;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:24];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
