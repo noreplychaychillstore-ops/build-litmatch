@@ -1,0 +1,108 @@
+"""Export and benchmark the OpenVoice V2 conversion window without user audio."""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn.utils import remove_weight_norm
+from torch.nn.utils.weight_norm import WeightNorm
+
+
+class ConversionWindow(nn.Module):
+    def __init__(self, voice):
+        super().__init__()
+        self.encoder = voice.enc_q
+        self.flow = voice.flow
+        self.decoder = voice.dec
+        self.zero_g = voice.zero_g
+
+    def forward(self, spectrum, source, target):
+        mask = torch.ones_like(spectrum[:, :1, :])
+        features = self.encoder.pre(spectrum)
+        features = self.encoder.enc(features, mask, g=torch.zeros_like(source) if self.zero_g else source)
+        posterior_mean = self.encoder.proj(features).chunk(2, dim=1)[0]
+        latent = self.flow(posterior_mean, mask, g=source)
+        result = self.flow(latent, mask, g=target, reverse=True)
+        return self.decoder(result, g=torch.zeros_like(target) if self.zero_g else target)
+
+
+def load_model(source, weights):
+    sys.path.insert(0, str(source.resolve()))
+    from openvoice.models import SynthesizerTrn
+
+    config = json.loads((weights / "config.json").read_text(encoding="utf-8"))
+    with torch.device("meta"):
+        model = SynthesizerTrn(0, 513, n_speakers=0, **config["model"]).eval()
+    state = torch.load(weights / "checkpoint.pth", map_location="cpu", weights_only=True, mmap=True)
+    model.load_state_dict(state["model"], strict=True, assign=True)
+    with torch.no_grad():
+        for layer in model.modules():
+            for hook in list(layer._forward_pre_hooks.values()):
+                if isinstance(hook, WeightNorm):
+                    remove_weight_norm(layer, hook.name)
+    return model
+
+
+def test_inputs(voice, frames):
+    generator = torch.Generator().manual_seed(13)
+    source = torch.rand((1, 513, 220), generator=generator).square()
+    target = torch.rand((1, 513, 220), generator=generator).square() * 0.6
+    window = source[:, :, :frames].contiguous()
+    return window, voice.ref_enc(source.transpose(1, 2)).unsqueeze(-1), voice.ref_enc(target.transpose(1, 2)).unsqueeze(-1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("weights", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--frames", type=int, choices=(33, 48), default=48)
+    parser.add_argument("--trace-only", action="store_true")
+    args = parser.parse_args()
+
+    torch.set_num_threads(3)
+    voice = load_model(args.source, args.weights)
+    convert = ConversionWindow(voice).eval()
+    with torch.inference_mode():
+        inputs = test_inputs(voice, args.frames)
+        original = voice.voice_conversion(inputs[0], torch.tensor([args.frames]), inputs[1], inputs[2], tau=0)[0]
+        traced = torch.jit.trace(convert, inputs)
+        expected = traced(*inputs)
+        torch.testing.assert_close(expected, original, atol=1e-5, rtol=1e-4)
+    print(f"Verified OpenVoice trace for a {args.frames}-frame window", flush=True)
+    if args.trace_only:
+        return
+
+    import coremltools as ct
+
+    names = ("spectrum", "source", "target")
+    model = ct.convert(traced, source="pytorch", convert_to="mlprogram",
+                       minimum_deployment_target=ct.target.iOS16,
+                       inputs=[ct.TensorType(name=name, shape=value.shape, dtype=np.float32)
+                               for name, value in zip(names, inputs)],
+                       outputs=[ct.TensorType(name="waveform", dtype=np.float32)],
+                       compute_precision=ct.precision.FLOAT16)
+    model.save(str(args.output))
+    values = {name: value.numpy() for name, value in zip(names, inputs)}
+    expected = expected.numpy().ravel()
+    predicted = model.predict(values)["waveform"].ravel()
+    assert predicted.shape == expected.shape and np.isfinite(predicted).all()
+    similarity = float(np.dot(predicted, expected) / (np.linalg.norm(predicted) * np.linalg.norm(expected)))
+    print(f"Core ML waveform correlation with PyTorch: {similarity:.4f}", flush=True)
+    assert similarity > 0.95
+    elapsed = []
+    for _ in range(25):
+        start = time.perf_counter()
+        model.predict(values)
+        elapsed.append((time.perf_counter() - start) * 1000)
+    p50, p95 = np.percentile(elapsed[3:], [50, 95])
+    print(f"Core ML {args.frames} frames: median {p50:.1f} ms, p95 {p95:.1f} ms on macOS", flush=True)
+
+
+if __name__ == "__main__":
+    main()
