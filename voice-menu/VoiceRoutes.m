@@ -73,6 +73,7 @@
 typedef NS_ENUM(int, LMRoute) { LMNoRoute, LMAgoraRoute, LMTRTCRoute };
 enum { LMAgoraReadOnly = 0, LMAgoraReadWrite = 2, LMTRTCReadWrite = 0 };
 static const uint64_t LMVoiceFrameTimeoutMs = 1800;
+static const uint64_t LMVoiceCheckFrameTimeoutMs = 300;
 static _Atomic(int) voiceMode;
 static _Atomic(uint64_t) lastFrame[3];
 static _Atomic(uint64_t) lastDistortedFrame[3];
@@ -107,16 +108,16 @@ static Method FindMethod(Class cls, SEL sel, const char *types) {
     return method && strcmp(method_getTypeEncoding(method), types) == 0 ? method : NULL;
 }
 
-static LMRoute CurrentRoute(void) {
+static LMRoute RecentFrameRoute(uint64_t timeoutMs) {
     uint64_t agora = atomic_load(&lastFrame[LMAgoraRoute]);
     uint64_t trtc = atomic_load(&lastFrame[LMTRTCRoute]);
     uint64_t latest = MAX(agora, trtc);
-    if (!latest || NowMs() - latest > LMVoiceFrameTimeoutMs) return LMNoRoute;
+    if (!latest || NowMs() - latest > timeoutMs) return LMNoRoute;
     return agora > trtc ? LMAgoraRoute : LMTRTCRoute;
 }
 
 static LMRoute ActiveRoute(void) {
-    LMRoute route = CurrentRoute();
+    LMRoute route = RecentFrameRoute(LMVoiceFrameTimeoutMs);
     if (route) return route;
     if (activeTRTCMic && activeTRTC) return LMTRTCRoute;
     id<LMAgoraEngine> engine = activeAgora;
@@ -139,10 +140,9 @@ static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int ra
     atomic_store(&lastFrame[source], now);
     if (distorted) atomic_store(&lastDistortedFrame[source], now);
     if (!os_unfair_lock_trylock(&captureLock)) return;
-    if (checking && (!captureRoute || captureRoute == source)) {
+    if (checking && captureRoute == source) {
         if (captureRate == 0) captureRate = rate;
         if (captureRate == rate) {
-            captureRoute = source;
             size_t available = (size_t)rate * 10 - captured;
             size_t count = MIN(frames, available);
             if (channels == 1) {
@@ -157,13 +157,27 @@ static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int ra
     os_unfair_lock_unlock(&captureLock);
 }
 
-void LMBeginVoiceCheck(void) {
+BOOL LMHasLiveVoiceFrames(void) {
+    return RecentFrameRoute(LMVoiceCheckFrameTimeoutMs) != LMNoRoute;
+}
+
+BOOL LMBeginVoiceCheck(void) {
     os_unfair_lock_lock(&captureLock);
     captured = 0;
     captureRate = 0;
-    captureRoute = LMNoRoute;
-    checking = YES;
+    captureRoute = RecentFrameRoute(LMVoiceCheckFrameTimeoutMs);
+    BOOL started = captureRoute != LMNoRoute;
+    checking = started;
     os_unfair_lock_unlock(&captureLock);
+    return started;
+}
+
+BOOL LMCancelEmptyVoiceCheck(void) {
+    os_unfair_lock_lock(&captureLock);
+    BOOL empty = checking && captured == 0;
+    if (empty) checking = NO;
+    os_unfair_lock_unlock(&captureLock);
+    return empty;
 }
 
 static void WriteLE(uint8_t *out, uint32_t data, size_t len) {
@@ -279,7 +293,7 @@ NSData *LMEndVoiceCheck(void) {
         distorted = mode == LMVoiceDistortion;
         os_unfair_lock_unlock(&dspLock);
     }
-    ReceivePCM(LMAgoraRoute, pcm, (size_t)frames, (int)rate, (int)channels, distorted && !self.muted);
+    if (!self.muted) ReceivePCM(LMAgoraRoute, pcm, (size_t)frames, (int)rate, (int)channels, distorted);
     return YES;
 }
 @end
@@ -337,7 +351,7 @@ NSData *LMEndVoiceCheck(void) {
         }
         os_unfair_lock_unlock(&trtcDSPLock);
     }
-    ReceivePCM(LMTRTCRoute, data.bytes, data.length / stride, (int)rate, channels, distorted && !self.muted);
+    if (!self.muted) ReceivePCM(LMTRTCRoute, data.bytes, data.length / stride, (int)rate, channels, distorted);
 }
 @end
 
@@ -578,7 +592,10 @@ static void InstallAgora(void) {
             if (enabled) AttachAgora(engine);
             int result = ((int (*)(id, SEL, bool))prior)(engine, enable, enabled);
             if (result == 0 && enabled) AgoraReady(engine);
-            if (result == 0 && !enabled) atomic_store(&lastDistortedFrame[LMAgoraRoute], 0);
+            if (result == 0 && !enabled) {
+                atomic_store(&lastFrame[LMAgoraRoute], 0);
+                atomic_store(&lastDistortedFrame[LMAgoraRoute], 0);
+            }
             return result;
         }));
     }
@@ -592,8 +609,12 @@ static void InstallAgora(void) {
             if (result == 0) {
                 LMAgoraObserver *observer = objc_getAssociatedObject(engine, &agoraObserverKey);
                 observer.muted = muted;
-                if (muted) atomic_store(&lastDistortedFrame[LMAgoraRoute], 0);
-                else AgoraReady(engine);
+                if (muted) {
+                    atomic_store(&lastFrame[LMAgoraRoute], 0);
+                    atomic_store(&lastDistortedFrame[LMAgoraRoute], 0);
+                } else {
+                    AgoraReady(engine);
+                }
             }
             return result;
         }));
@@ -693,6 +714,7 @@ static void InstallTRTC(void) {
                 AttachTRTC(cloud);
                 TRTCStarted(cloud);
             } else {
+                atomic_store(&lastFrame[LMTRTCRoute], 0);
                 atomic_store(&lastDistortedFrame[LMTRTCRoute], 0);
             }
         }));

@@ -135,6 +135,8 @@ int main(void) {
         RunMainQueue();
         NSCAssert(fabs(agora.pitch - 0.92) < 0.0001, @"Agora did not apply the Nam pitch on join");
         NSCAssert([LMActiveVoiceRoute() isEqualToString:@"Agora"], @"Agora route was not tracked");
+        NSCAssert(!LMHasLiveVoiceFrames() && !LMBeginVoiceCheck(),
+                  @"Check Voice selected the Agora connection before receiving a mic frame");
         id<MockAudioObserver> proxy = agora.agoraAudioFrameDelegate;
         AgoraAudioParam *params = [proxy getRecordAudioParams];
         NSCAssert(params.sampleRate == 16000 && params.samplesPerCall == 160 && params.mode == 2 &&
@@ -161,9 +163,14 @@ int main(void) {
         hostFrame.samplesPerSec = 16000;
         [proxy onRecordAudioFrame:hostFrame];
         NSCAssert(hostObserver.recordCalls == 1 && LMVoiceDistortionActive(), @"Agora did not forward and process the mic frame");
+        NSCAssert(LMHasLiveVoiceFrames() && LMBeginVoiceCheck(), @"Check Voice did not select the active Agora mic");
+        NSCAssert(LMCancelEmptyVoiceCheck() && !LMEndVoiceCheck(),
+                  @"Check Voice did not release the live capture when no further frames arrived");
         [agora muteLocalAudioStream:YES];
         [proxy onRecordAudioFrame:hostFrame];
         NSCAssert(!LMVoiceDistortionActive(), @"Agora reported an outgoing frame while muted");
+        NSCAssert(!LMHasLiveVoiceFrames() && !LMBeginVoiceCheck(),
+                  @"Check Voice selected muted Agora mic frames");
         [agora leaveChannel:nil];
         RunMainQueue();
         NSCAssert(!LMActiveVoiceRoute(), @"Agora route survived leave");
@@ -205,6 +212,8 @@ int main(void) {
         NSCAssert(trtc.formatAttempts == 2, @"TRTC did not retry the writable format after starting capture");
         NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not select its SDK man preset");
         NSCAssert([LMActiveVoiceRoute() isEqualToString:@"Tencent TRTC"], @"TRTC route was not tracked");
+        NSCAssert(!LMHasLiveVoiceFrames() && !LMBeginVoiceCheck(),
+                  @"Check Voice selected the TRTC connection before receiving a mic frame");
         LMSelectVoice(1);
         NSCAssert(trtc.manager.voiceChangerType == 3, @"TRTC did not update to the SDK man preset");
         [trtc muteLocalAudio:NO];
@@ -225,8 +234,9 @@ int main(void) {
         NSCAssert(![trtcFrame.data isEqualToData:dry], @"TRTC did not write locally processed Nữ PCM");
         trtcFrame.data = dry;
         LMSelectVoice(LMVoiceDistortion);
-        LMBeginVoiceCheck();
+        NSCAssert(LMHasLiveVoiceFrames() && LMBeginVoiceCheck(), @"Check Voice did not select the active TRTC mic");
         [trtcObserver onLocalProcessedAudioFrame:trtcFrame];
+        NSCAssert(!LMCancelEmptyVoiceCheck(), @"Check Voice discarded a recording with captured mic frames");
         NSData *preview = LMEndVoiceCheck();
         NSCAssert([trtcFrame.data isEqualToData:[NSData dataWithBytes:expected length:sizeof expected]],
                   @"TRTC did not apply Phá to the mic frame");
@@ -248,6 +258,6 @@ int main(void) {
         [trtc stopLocalAudio];
         RunMainQueue();
 
-        puts("Live voice: Agora and TRTC route transitions, Phá distortion and Check Voice verified");
+        puts("Live voice: Agora and TRTC route transitions, Phá, and Check Voice mic selection verified");
     }
 }

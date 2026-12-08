@@ -68,10 +68,12 @@ static NSData *ReadMicPreview(NSURL *url, NSUInteger voice) {
     }
 #if LM_OPENVOICE_ASSETS
     if (voice == LMVoiceFemale) {
-        NSError *error = nil;
-        NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
-        if (audio) return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
-        if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
+        if (@available(iOS 16.0, *)) {
+            NSError *error = nil;
+            NSData *audio = LMRenderReferencePCM(samples, buffer.frameLength, rate, &error);
+            if (audio) return LMVoiceCheckWAV(audio.bytes, audio.length / sizeof(int16_t), LMNeuralVoiceRate);
+            if (error) NSLog(@"OpenVoice preview: %@ (%ld)", error.domain, (long)error.code);
+        }
     }
 #endif
     if (!LMRenderVoicePreview(samples, buffer.frameLength, rate, (int)voice)) return nil;
@@ -601,9 +603,11 @@ static BOOL IsBanner(UIView *view) {
         AVNumberOfChannelsKey: @1, AVLinearPCMBitDepthKey: @16,
         AVLinearPCMIsFloatKey: @NO, AVLinearPCMIsBigEndianKey: @NO,
     };
-    AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:NULL];
+    NSError *error = nil;
+    AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:&error];
     recorder.delegate = self;
     if (![recorder recordForDuration:LMVoiceCheckDuration]) {
+        if (error) NSLog(@"Check Voice recorder: %@ (%ld)", error.domain, (long)error.code);
         [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
         [self restorePreviewSession];
         [self refresh:@"Không bắt đầu được bản thu. Bấm Thu thử để thử lại."];
@@ -616,59 +620,61 @@ static BOOL IsBanner(UIView *view) {
     [self refresh:nil];
 }
 
+- (void)requestLocalRecording {
+    NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+    if (![usage isKindOfClass:NSString.class] || usage.length == 0) {
+        [self refresh:@"Bản cài này thiếu cấu hình quyền mic."];
+        return;
+    }
+    self.requestingMicrophone = YES;
+    [self refresh:@"Đang mở mic…"];
+    __weak UIView *requestedOverlay = self.overlay;
+    void (^completion)(BOOL) = ^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.requestingMicrophone = NO;
+            if (!requestedOverlay.window || self.overlay != requestedOverlay || self.checkPanel.hidden) {
+                [self refresh:nil];
+            } else if (granted) {
+                [self startLocalRecording];
+            } else {
+                [self refresh:@"Bật quyền Micrô cho Litmatch trong Cài đặt."];
+            }
+        });
+    };
+    if (@available(iOS 17.0, *)) {
+        [AVAudioApplication requestRecordPermissionWithCompletionHandler:completion];
+    } else {
+        [AVAudioSession.sharedInstance requestRecordPermission:completion];
+    }
+}
+
 - (void)toggleRecording {
     if (self.recording) {
         [self stopRecording];
         return;
     }
     if (self.requestingMicrophone || self.pendingPreview) return;
-#if LM_OPENVOICE_ASSETS
-    if (self.selectedVoice == LMVoiceFemale && !LMActiveVoiceRoute()) {
-        if (@available(iOS 16.0, *)) {
-            // The bundled Core ML model can load on this OS.
-        } else {
-            [self refresh:@"Giọng Nữ trong Check Voice yêu cầu iOS 16 trở lên."];
-            return;
-        }
-    }
-#endif
     [self stopPlayback];
-    if (!LMActiveVoiceRoute()) {
-        NSString *usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
-        if (![usage isKindOfClass:NSString.class] || usage.length == 0) {
-            [self refresh:@"Bản cài này thiếu cấu hình quyền mic."];
-            return;
-        }
-        self.requestingMicrophone = YES;
-        [self refresh:nil];
-        __weak UIView *requestedOverlay = self.overlay;
-        void (^completion)(BOOL) = ^(BOOL granted) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.requestingMicrophone = NO;
-                if (!requestedOverlay.window || self.overlay != requestedOverlay || self.checkPanel.hidden) {
-                    [self refresh:nil];
-                } else if (granted) {
-                    [self startLocalRecording];
-                } else {
-                    [self refresh:@"Bật quyền Micrô cho Litmatch trong Cài đặt."];
-                }
-            });
-        };
-        if (@available(iOS 17.0, *)) {
-            [AVAudioApplication requestRecordPermissionWithCompletionHandler:completion];
-        } else {
-            [AVAudioSession.sharedInstance requestRecordPermission:completion];
-        }
+    self.voiceCheck = nil;
+    if (!LMBeginVoiceCheck()) {
+        [self requestLocalRecording];
         return;
     }
-    self.voiceCheck = nil;
     self.localVoiceCheck = NO;
-    LMBeginVoiceCheck();
     self.recording = YES;
     __weak VoiceMenu *weakSelf = self;
-    self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:LMVoiceCheckDuration repeats:NO block:^(NSTimer *timer) {
+    NSTimer *captureTimer = [NSTimer scheduledTimerWithTimeInterval:LMVoiceCheckDuration repeats:NO block:^(NSTimer *timer) {
         [weakSelf stopRecording];
     }];
+    self.recordTimer = captureTimer;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        VoiceMenu *menu = weakSelf;
+        if (menu.recordTimer != captureTimer || !LMCancelEmptyVoiceCheck()) return;
+        [captureTimer invalidate];
+        menu.recordTimer = nil;
+        menu.recording = NO;
+        [menu requestLocalRecording];
+    });
     [self refresh:nil];
 }
 
@@ -737,7 +743,7 @@ static BOOL IsBanner(UIView *view) {
 - (void)playRecording {
     if (!self.voiceCheck || self.recording || self.requestingMicrophone || self.pendingPreview) return;
     [self.player stop];
-    if (self.localVoiceCheck && !LMActiveVoiceRoute() && ![self preparePreviewSession]) {
+    if (self.localVoiceCheck && !LMHasLiveVoiceFrames() && ![self preparePreviewSession]) {
         [self refresh:@"Không mở được âm thanh. Bấm Nghe lại để thử lại."];
         return;
     }
