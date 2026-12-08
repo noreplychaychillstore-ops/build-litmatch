@@ -1,6 +1,17 @@
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <string.h>
+
+@protocol LMRecordingEngine
+- (int)startAudioRecordingWithConfig:(id)configuration;
+- (int)stopAudioRecording;
+@end
+
+@protocol LMRecordingConfiguration
+- (void)setFilePath:(NSString *)path;
+- (void)setRecordingPosition:(NSInteger)position;
+@end
 
 static __weak id activeEngine;
 static BOOL installed;
@@ -56,7 +67,13 @@ static void InstallAgoraHook(void) {
 @interface VoiceMenu : NSObject
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UILabel *status;
-@property(nonatomic, weak) UILabel *info;
+@property(nonatomic, weak) UIStackView *checkPanel;
+@property(nonatomic, weak) UIButton *recordButton;
+@property(nonatomic, weak) UIButton *playButton;
+@property(nonatomic, copy) NSString *recordPath;
+@property(nonatomic, strong) id<LMRecordingEngine> recordingEngine;
+@property(nonatomic, strong) AVAudioPlayer *player;
+@property(nonatomic, strong) NSTimer *recordTimer;
 @property(nonatomic, weak) UIStackView *presetRows;
 @property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
@@ -177,7 +194,7 @@ static id CurrentEngine(void) {
     title.font = [UIFont boldSystemFontOfSize:24];
     title.accessibilityTraits = UIAccessibilityTraitHeader;
     [card addArrangedSubview:title];
-    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Thông tin"]];
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Giọng", @"Check Voice"]];
     tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     tabs.selectedSegmentIndex = 0;
     [tabs addTarget:self action:@selector(changeTab:) forControlEvents:UIControlEventValueChanged];
@@ -186,10 +203,24 @@ static id CurrentEngine(void) {
     info.numberOfLines = 0;
     info.textColor = UIColor.whiteColor;
     info.font = [UIFont systemFontOfSize:14];
-    info.text = @"Hiệu ứng áp dụng cho mic trong cuộc gọi Agora. Chọn Gốc để tắt hiệu ứng.";
-    info.hidden = YES;
-    self.info = info;
-    [card addArrangedSubview:info];
+    info.text = @"Chọn giọng, vào cuộc gọi Agora rồi thu tối đa 10 giây. Bản ghi chỉ có mic của bạn.";
+    UIButton *record = [UIButton buttonWithType:UIButtonTypeSystem];
+    [record setTitle:@"Thu thử" forState:UIControlStateNormal];
+    [record addTarget:self action:@selector(toggleRecording) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
+    [play setTitle:@"Nghe lại" forState:UIControlStateNormal];
+    [play addTarget:self action:@selector(playRecording) forControlEvents:UIControlEventTouchUpInside];
+    for (UIButton *button in @[record, play]) {
+        button.tintColor = Accent();
+        [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    }
+    self.recordButton = record;
+    self.playButton = play;
+    UIStackView *check = [[UIStackView alloc] initWithArrangedSubviews:@[info, record, play]];
+    check.axis = UILayoutConstraintAxisVertical;
+    check.hidden = YES;
+    self.checkPanel = check;
+    [card addArrangedSubview:check];
     UILabel *status = [UILabel new];
     status.textColor = Accent();
     status.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
@@ -224,9 +255,70 @@ static id CurrentEngine(void) {
 }
 
 - (void)changeTab:(UISegmentedControl *)sender {
+    if (sender.selectedSegmentIndex == 0) {
+        [self stopRecording];
+        [self.player stop];
+    }
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
-    self.info.hidden = !self.presetRows.hidden;
+    self.checkPanel.hidden = !self.presetRows.hidden;
     [self refresh:nil];
+}
+
+- (void)toggleRecording {
+    if (self.recordingEngine) {
+        [self stopRecording];
+        return;
+    }
+    [self.player stop];
+    self.player = nil;
+    id engine = CurrentEngine();
+    id config = [NSClassFromString(@"AgoraAudioRecordingConfiguration") new];
+    if (![engine respondsToSelector:@selector(startAudioRecordingWithConfig:)] ||
+        ![engine respondsToSelector:@selector(stopAudioRecording)] ||
+        ![config respondsToSelector:@selector(setFilePath:)] ||
+        ![config respondsToSelector:@selector(setRecordingPosition:)]) {
+        [self refresh:@"Không tìm thấy bộ ghi Agora. Hãy vào cuộc gọi Agora trước."];
+        return;
+    }
+    NSString *name = [NSString stringWithFormat:@"voice-check-%@.wav", NSUUID.UUID.UUIDString];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    [(id<LMRecordingConfiguration>)config setFilePath:path];
+    // AgoraAudioRecordingPositionRecording: local mic only.
+    [(id<LMRecordingConfiguration>)config setRecordingPosition:1];
+    int result = [(id<LMRecordingEngine>)engine startAudioRecordingWithConfig:config];
+    if (result != 0) {
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        [self refresh:[NSString stringWithFormat:@"Không thu được (Agora %d).", result]];
+        return;
+    }
+    if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
+    self.recordPath = path;
+    self.recordingEngine = engine;
+    __weak VoiceMenu *weakSelf = self;
+    self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
+        [weakSelf stopRecording];
+    }];
+    [self refresh:@"Đang thu mic…"];
+}
+
+- (void)stopRecording {
+    if (!self.recordingEngine) return;
+    [self.recordTimer invalidate];
+    self.recordTimer = nil;
+    int result = [self.recordingEngine stopAudioRecording];
+    self.recordingEngine = nil;
+    [self refresh:result == 0 ? @"Đã dừng thu. Bấm Nghe lại." :
+        [NSString stringWithFormat:@"Agora báo lỗi khi dừng thu (%d).", result]];
+}
+
+- (void)playRecording {
+    if (!self.recordPath || self.recordingEngine) return;
+    [self.player stop];
+    NSError *error;
+    AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithContentsOfURL:
+        [NSURL fileURLWithPath:self.recordPath] error:&error];
+    self.player = player;
+    if (![player play]) [self refresh:@"Chưa phát được. Thử thu lại trong cuộc gọi Agora."];
 }
 
 - (void)drag:(UIPanGestureRecognizer *)gesture {
@@ -247,6 +339,8 @@ static id CurrentEngine(void) {
 - (void)refresh:(NSString *)message {
     self.status.text = message ?: (CurrentEngine() ? nil : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
     self.status.hidden = self.status.text.length == 0;
+    [self.recordButton setTitle:self.recordingEngine ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
+    self.playButton.enabled = self.recordPath != nil && self.recordingEngine == nil;
     for (UIButton *choice in self.choices) {
         BOOL active = (NSUInteger)choice.tag == selected;
         UIButtonConfiguration *config = choice.configuration;
@@ -272,6 +366,11 @@ static id CurrentEngine(void) {
 }
 
 - (void)close {
+    [self stopRecording];
+    [self.player stop];
+    self.player = nil;
+    if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
+    self.recordPath = nil;
     [self.overlay removeFromSuperview];
     self.choices = nil;
 }
