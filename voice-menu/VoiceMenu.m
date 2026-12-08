@@ -5,6 +5,7 @@
 #include <math.h>
 #import <string.h>
 #import "VoiceRoutes.h"
+#include "ThreeFingerTap.h"
 
 @interface VoiceMenu : NSObject
 @property(nonatomic, weak) UIView *overlay;
@@ -23,7 +24,8 @@
 @property(nonatomic, weak) UIStackView *presetRows;
 @property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
-- (void)toggleMenu:(UITapGestureRecognizer *)gesture;
+- (UIWindow *)windowForMenuTap:(UIEvent *)event;
+- (void)toggleMenuInWindow:(UIWindow *)window;
 - (void)showInWindow:(UIWindow *)window;
 - (void)attachWindow:(UIWindow *)window;
 - (void)background:(NSNotification *)notification;
@@ -76,7 +78,7 @@ static UIColor *Accent(void) {
 @end
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
-static const char menuGestureKey;
+static void InstallMenuTouchMonitor(VoiceMenu *menu);
 static BOOL launchGateInstalled, returnGateInstalled;
 
 static BOOL InstallSplashGate(NSString *className) {
@@ -211,7 +213,10 @@ static BOOL IsBanner(UIView *view) {
     return NO;
 }
 
-@implementation VoiceMenu
+@implementation VoiceMenu {
+    LMThreeFingerTap _menuTap;
+    __weak UIWindow *_tapWindow;
+}
 - (void)hideBannersInView:(UIView *)view {
     if (IsBanner(view)) {
         if (!view.hidden) {
@@ -264,18 +269,49 @@ static BOOL IsBanner(UIView *view) {
 
 - (void)attachWindow:(UIWindow *)window {
     LMInstallVoiceHooks();
-    if (window.windowLevel != UIWindowLevelNormal || objc_getAssociatedObject(window, &menuGestureKey)) return;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMenu:)];
-    tap.numberOfTouchesRequired = 3;
-    tap.numberOfTapsRequired = 1;
-    [window addGestureRecognizer:tap];
-    objc_setAssociatedObject(window, &menuGestureKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (window.windowLevel == UIWindowLevelNormal) InstallMenuTouchMonitor(self);
 }
 
-- (void)toggleMenu:(UITapGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateRecognized) return;
-    UIWindow *window = gesture.view.window;
-    if (!window) return;
+- (UIWindow *)windowForMenuTap:(UIEvent *)event {
+    if (event.type != UIEventTypeTouches) return nil;
+    UIWindow *window = _tapWindow;
+    if (!window.isKeyWindow) window = nil;
+    if (!window) {
+        _menuTap = (LMThreeFingerTap){0};
+        for (UITouch *touch in event.allTouches) {
+            UIWindow *candidate = touch.window;
+            if (touch.type == UITouchTypeDirect && touch.phase == UITouchPhaseBegan &&
+                candidate.isKeyWindow && candidate.windowLevel == UIWindowLevelNormal) {
+                window = candidate;
+                _tapWindow = window;
+                break;
+            }
+        }
+        if (!window) return nil;
+    }
+
+    LMTouchSample points[16];
+    size_t count = 0;
+    for (UITouch *touch in [event touchesForWindow:window]) {
+        if (touch.type != UITouchTypeDirect) continue;
+        if (count == sizeof points / sizeof points[0]) {
+            _menuTap.rejected = true;
+            break;
+        }
+        CGPoint pos = [touch locationInView:window];
+        LMTouchPhase phase = LMTouchHeld;
+        if (touch.phase == UITouchPhaseBegan) phase = LMTouchBegan;
+        else if (touch.phase == UITouchPhaseEnded) phase = LMTouchEnded;
+        else if (touch.phase == UITouchPhaseCancelled) phase = LMTouchCancelled;
+        points[count++] = (LMTouchSample){(uintptr_t)(__bridge void *)touch, pos.x, pos.y, phase};
+    }
+    bool recognized = LMUpdateThreeFingerTap(&_menuTap, points, count, event.timestamp);
+    if (!_menuTap.count) _tapWindow = nil;
+    return recognized ? window : nil;
+}
+
+- (void)toggleMenuInWindow:(UIWindow *)window {
+    if (!window.isKeyWindow || window.hidden) return;
     if (self.overlay.superview == window) {
         [self close];
         return;
@@ -559,9 +595,33 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)background:(NSNotification *)notification {
+    _menuTap = (LMThreeFingerTap){0};
+    _tapWindow = nil;
     [self close];
 }
 @end
+
+static void InstallMenuTouchMonitor(VoiceMenu *menu) {
+    static BOOL installed;
+    if (installed) return;
+    UIApplication *application = UIApplication.sharedApplication;
+    if (!application) return;
+    Class cls = object_getClass(application);
+    SEL selector = @selector(sendEvent:);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (signature.numberOfArguments != 3 || signature.methodReturnType[0] != 'v' ||
+        [signature getArgumentTypeAtIndex:2][0] != '@') return;
+    IMP original = method_getImplementation(method);
+    IMP wrapper = imp_implementationWithBlock(^(UIApplication *receiver, UIEvent *event) {
+        UIWindow *window = [menu windowForMenuTap:event];
+        ((void (*)(id, SEL, UIEvent *))original)(receiver, selector, event);
+        if (window) dispatch_async(dispatch_get_main_queue(), ^{ [menu toggleMenuInWindow:window]; });
+    });
+    class_replaceMethod(cls, selector, wrapper, method_getTypeEncoding(method));
+    installed = YES;
+}
 
 __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
@@ -571,6 +631,7 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
         dispatch_async(dispatch_get_main_queue(), ^{
+            InstallMenuTouchMonitor(menu);
             [menu applyBannerSetting];
             [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(attach:)
                 name:UIWindowDidBecomeKeyNotification object:nil];
