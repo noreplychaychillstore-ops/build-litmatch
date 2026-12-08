@@ -2,69 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <string.h>
-
-@protocol LMRecordingEngine
-- (int)startAudioRecordingWithConfig:(id)configuration;
-- (int)stopAudioRecording;
-@end
-
-@protocol LMRecordingConfiguration
-- (void)setFilePath:(NSString *)path;
-- (void)setRecordingPosition:(NSInteger)position;
-- (void)setRecordingSampleRate:(NSInteger)sampleRate;
-- (void)setRecordingChannel:(NSInteger)channel;
-@end
-
-static __weak id activeEngine;
-static BOOL installed;
-// AgoraAudioEffectPreset: Off, VoiceChangerEffectUncle, VoiceChangerEffectGirl.
-static const NSInteger effects[] = {0, 33685760, 33686784};
-static NSUInteger selected;
-
-static NSString *SetEffect(id engine, NSInteger effect) {
-    SEL selector = NSSelectorFromString(@"setAudioEffectPreset:");
-    NSMethodSignature *signature = [engine methodSignatureForSelector:selector];
-    if (signature.numberOfArguments != 3 ||
-        strcmp(signature.methodReturnType, @encode(int)) != 0) {
-        return @"Không nhận diện được API hiệu ứng giọng Agora.";
-    }
-    NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
-    call.target = engine;
-    call.selector = selector;
-    const char *type = [signature getArgumentTypeAtIndex:2];
-    if (strcmp(type, @encode(NSInteger)) == 0) {
-        [call setArgument:&effect atIndex:2];
-    } else if (strcmp(type, @encode(int)) == 0) {
-        int value = (int)effect;
-        [call setArgument:&value atIndex:2];
-    } else {
-        return @"Kiểu tham số preset không khớp.";
-    }
-    [call invoke];
-    int result;
-    [call getReturnValue:&result];
-    return result == 0 ? nil : [NSString stringWithFormat:@"Agora trả mã %d.", result];
-}
-
-static void InstallAgoraHook(void) {
-    if (installed) return;
-    SEL selector = NSSelectorFromString(@"sharedEngineWithAppId:delegate:");
-    Method method = class_getClassMethod(NSClassFromString(@"AgoraRtcEngineKit"), selector);
-    if (!method) return;
-    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
-    if (sig.numberOfArguments != 4 || sig.methodReturnType[0] != '@' ||
-        [sig getArgumentTypeAtIndex:2][0] != '@' || [sig getArgumentTypeAtIndex:3][0] != '@') return;
-    IMP original = method_getImplementation(method);
-    IMP replacement = imp_implementationWithBlock(^id(id receiver, id appID, id delegate) {
-        id engine = ((id (*)(id, SEL, id, id))original)(receiver, selector, appID, delegate);
-        @synchronized (NSObject.class) {
-            activeEngine = engine;
-        }
-        return engine;
-    });
-    method_setImplementation(method, replacement);
-    installed = YES;
-}
+#import "VoiceRoutes.h"
 
 @interface VoiceMenu : NSObject
 @property(nonatomic, weak) UIView *overlay;
@@ -75,10 +13,9 @@ static void InstallAgoraHook(void) {
 @property(nonatomic, strong) NSHashTable<UIView *> *hiddenBanners;
 @property(nonatomic, weak) UIButton *recordButton;
 @property(nonatomic, weak) UIButton *playButton;
-@property(nonatomic, copy) NSString *recordPath;
-@property(nonatomic) BOOL recordingReady;
-@property(nonatomic, strong) id<LMRecordingEngine> recordingEngine;
-@property(nonatomic, strong) id recordingConfiguration;
+@property(nonatomic, strong) NSData *voiceCheck;
+@property(nonatomic) BOOL recording;
+@property(nonatomic) NSUInteger selectedVoice;
 @property(nonatomic, strong) AVAudioPlayer *player;
 @property(nonatomic, strong) NSTimer *recordTimer;
 @property(nonatomic, weak) UIStackView *presetRows;
@@ -86,23 +23,37 @@ static void InstallAgoraHook(void) {
 - (void)attach:(NSNotification *)notification;
 - (void)show:(UIButton *)sender;
 - (void)attachWindow:(UIWindow *)window;
+- (void)background:(NSNotification *)notification;
 @end
 
 static UIColor *Accent(void) {
     return [UIColor colorWithRed:0.23 green:0.91 blue:0.96 alpha:1];
 }
 
-static id CurrentEngine(void) {
-    @synchronized (NSObject.class) {
-        return activeEngine;
-    }
-}
-
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
+
+static BOOL InstallSplashGate(void) {
+    static BOOL installed;
+    if (installed) return YES;
+    Class cls = NSClassFromString(@"LitSplashAdManager");
+    SEL selector = NSSelectorFromString(@"isAdDisabled");
+    Method method = class_getInstanceMethod(cls, selector);
+    // Litmatch 7.79.2 uses this gate before requesting or showing cached ads.
+    if (!method || strcmp(method_getTypeEncoding(method), "B16@0:8") != 0) return NO;
+    IMP original = method_getImplementation(method);
+    IMP wrapper = imp_implementationWithBlock(^BOOL(id receiver) {
+        return [NSUserDefaults.standardUserDefaults boolForKey:BannerSetting] ||
+            ((BOOL (*)(id, SEL))original)(receiver, selector);
+    });
+    class_replaceMethod(cls, selector, wrapper, method_getTypeEncoding(method));
+    installed = YES;
+    return YES;
+}
 
 typedef void (^LMAdLoadCompletion)(id, NSError *);
 
 static void InstallAppOpenFilter(void) {
+    if (InstallSplashGate()) return;
     static BOOL installedFilter;
     if (installedFilter) return;
     Class adClass = NSClassFromString(@"GADAppOpenAd");
@@ -199,7 +150,7 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)attachWindow:(UIWindow *)window {
-    InstallAgoraHook();
+    LMInstallVoiceHooks();
     if (window.windowLevel != UIWindowLevelNormal) return;
     UIView *existing = [window viewWithTag:0x564F4943];
     if (existing) {
@@ -305,7 +256,7 @@ static BOOL IsBanner(UIView *view) {
     info.numberOfLines = 0;
     info.textColor = UIColor.whiteColor;
     info.font = [UIFont systemFontOfSize:14];
-    info.text = @"Chọn giọng rồi thu tối đa 10 giây trong cuộc gọi Agora. Bản thu mic của bạn sẽ tự phát khi lưu xong.";
+    info.text = @"Bật mic trong cuộc gọi rồi thu tối đa 10 giây. Bản thu sẽ tự phát khi dừng.";
     UIButton *record = [UIButton buttonWithType:UIButtonTypeSystem];
     [record setTitle:@"Thu thử" forState:UIControlStateNormal];
     [record addTarget:self action:@selector(toggleRecording) forControlEvents:UIControlEventTouchUpInside];
@@ -335,7 +286,7 @@ static BOOL IsBanner(UIView *view) {
     bannerRow.alignment = UIStackViewAlignmentCenter;
     bannerRow.spacing = 12;
     UILabel *bannerHint = [UILabel new];
-    bannerHint.text = @"Ẩn banner nhận diện được và bỏ qua quảng cáo mở app của Google.";
+    bannerHint.text = @"Ẩn banner nhận diện được và bỏ qua quảng cáo mở app. Khởi động lại Litmatch sau khi đổi.";
     bannerHint.textColor = Accent();
     bannerHint.font = [UIFont systemFontOfSize:13];
     bannerHint.numberOfLines = 0;
@@ -379,132 +330,62 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)changeTab:(UISegmentedControl *)sender {
-    if (sender.selectedSegmentIndex != 1) {
-        [self stopRecording];
-        [self.player stop];
-    }
     self.presetRows.hidden = sender.selectedSegmentIndex != 0;
     self.checkPanel.hidden = sender.selectedSegmentIndex != 1;
     self.adPanel.hidden = sender.selectedSegmentIndex != 2;
+    if (self.checkPanel.hidden) {
+        [self stopRecording];
+        [self.player stop];
+    }
     [self refresh:nil];
 }
 
 - (void)toggleRecording {
-    if (self.recordingEngine) {
+    if (self.recording) {
         [self stopRecording];
         return;
     }
     [self.player stop];
     self.player = nil;
-    id engine = CurrentEngine();
-    id config = [NSClassFromString(@"AgoraAudioRecordingConfiguration") new];
-    if (![engine respondsToSelector:@selector(startAudioRecordingWithConfig:)] ||
-        ![engine respondsToSelector:@selector(stopAudioRecording)] ||
-        ![config respondsToSelector:@selector(setFilePath:)] ||
-        ![config respondsToSelector:@selector(setRecordingPosition:)]) {
-        [self refresh:@"Không tìm thấy bộ ghi Agora. Hãy vào cuộc gọi Agora trước."];
-        return;
-    }
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSURL *caches = [files URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *directory = [caches URLByAppendingPathComponent:@"LMVoiceMenu" isDirectory:YES];
-    NSError *directoryError = nil;
-    if (!directory || ![files createDirectoryAtURL:directory withIntermediateDirectories:YES
-        attributes:nil error:&directoryError]) {
-        [self refresh:[NSString stringWithFormat:@"Không tạo được thư mục thu (iOS %ld).", (long)directoryError.code]];
-        return;
-    }
-    NSString *name = [NSString stringWithFormat:@"voice-check-%@.wav", NSUUID.UUID.UUIDString];
-    NSString *path = [directory URLByAppendingPathComponent:name].path;
-    [(id<LMRecordingConfiguration>)config setFilePath:path];
-    // AgoraAudioRecordingPositionRecording: local mic only.
-    [(id<LMRecordingConfiguration>)config setRecordingPosition:1];
-    if ([config respondsToSelector:@selector(setRecordingSampleRate:)])
-        [(id<LMRecordingConfiguration>)config setRecordingSampleRate:32000];
-    if ([config respondsToSelector:@selector(setRecordingChannel:)])
-        [(id<LMRecordingConfiguration>)config setRecordingChannel:1];
-    int result = [(id<LMRecordingEngine>)engine startAudioRecordingWithConfig:config];
-    if (result != 0) {
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-        [self refresh:[NSString stringWithFormat:@"Không thu được (Agora %d).", result]];
-        return;
-    }
-    if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
-    self.recordPath = path;
-    self.recordingReady = NO;
-    self.recordingEngine = engine;
-    self.recordingConfiguration = config;
+    self.voiceCheck = nil;
+    LMBeginVoiceCheck();
+    self.recording = YES;
     __weak VoiceMenu *weakSelf = self;
     self.recordTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
         [weakSelf stopRecording];
     }];
-    [self refresh:@"Đang thu mic…"];
+    NSString *source = LMActiveVoiceRoute();
+    [self refresh:source ? [@"Đang thu mic qua " stringByAppendingString:source]
+                         : @"Đang chờ mẫu mic. Vào cuộc gọi và bật mic."];
 }
 
 - (void)stopRecording {
-    if (!self.recordingEngine) return;
+    if (!self.recording) return;
+    self.recording = NO;
     [self.recordTimer invalidate];
     self.recordTimer = nil;
-    int result = [self.recordingEngine stopAudioRecording];
-    self.recordingEngine = nil;
-    self.recordingConfiguration = nil;
-    if (result != 0) {
-        [self refresh:[NSString stringWithFormat:@"Agora báo lỗi khi dừng thu (%d).", result]];
-        return;
-    }
-    [self refresh:@"Đang lưu bản thu…"];
-    [self waitForRecording:self.recordPath attempts:20];
-}
-
-- (void)waitForRecording:(NSString *)path attempts:(NSUInteger)attempts {
-    if (!path || ![self.recordPath isEqualToString:path] || self.recordingEngine) return;
-    NSError *fileError = nil;
-    NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:&fileError][NSFileSize];
-    NSError *decodeError = nil;
-    NSURL *url = [NSURL fileURLWithPath:path];
-    AVAudioPlayer *probe = size.unsignedLongLongValue > 44 ?
-        [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&decodeError] : nil;
-    if (probe.duration > 0) {
-        self.recordingReady = YES;
-        if (self.overlay && self.checkPanel && !self.checkPanel.hidden) {
-            [self playRecording];
-        } else {
-            [self refresh:@"Đã lưu bản thu. Bấm Nghe lại."];
-        }
-        return;
-    }
-    if (attempts > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
-            [self waitForRecording:path attempts:attempts - 1];
-        });
-        return;
-    }
-    if (!size) {
-        [self refresh:[NSString stringWithFormat:@"Agora chưa tạo file (iOS %ld). Kiểm tra cuộc gọi Agora đang diễn ra và mic đang bật.",
-            (long)fileError.code]];
-    } else if (!probe && decodeError) {
-        [self refresh:[NSString stringWithFormat:@"iOS không đọc được file thu (%@ %ld).",
-            decodeError.domain, (long)decodeError.code]];
+    self.voiceCheck = LMEndVoiceCheck();
+    if (!self.voiceCheck) {
+        [self refresh:@"Không nhận được mẫu mic từ Agora hoặc TRTC. Thoát cuộc gọi, vào lại và bật mic."];
+    } else if (self.overlay && !self.checkPanel.hidden) {
+        [self playRecording];
     } else {
-        [self refresh:@"Bản thu chưa có âm thanh. Kiểm tra mic đang bật trong cuộc gọi Agora."];
+        [self refresh:nil];
     }
 }
 
 - (void)playRecording {
-    if (!self.recordingReady || !self.recordPath || self.recordingEngine) return;
+    if (!self.voiceCheck || self.recording) return;
     [self.player stop];
     NSError *error = nil;
-    AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithContentsOfURL:
-        [NSURL fileURLWithPath:self.recordPath] error:&error];
-    self.player = player;
-    if (!player) {
-        [self refresh:[NSString stringWithFormat:@"Không mở được bản thu (%@ %ld).",
+    self.player = [[AVAudioPlayer alloc] initWithData:self.voiceCheck error:&error];
+    if (!self.player) {
+        [self refresh:[NSString stringWithFormat:@"Không đọc được bản thu (%@ %ld).",
             error.domain, (long)error.code]];
-    } else if (![player prepareToPlay] || ![player play]) {
-        [self refresh:@"File thu đọc được, nhưng iOS không phát được lúc này. Thử nghe lại sau khi rời cuộc gọi."];
+    } else if (![self.player play]) {
+        [self refresh:@"iOS chưa phát được trong cuộc gọi. Rời cuộc gọi rồi bấm Nghe lại."];
     } else {
-        [self refresh:@"Đang phát bản thu. Bấm Nghe lại để phát từ đầu."];
+        [self refresh:@"Đang nghe lại bản thu."];
     }
 }
 
@@ -524,12 +405,12 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)refresh:(NSString *)message {
-    self.status.text = message ?: (CurrentEngine() ? nil : @"Chưa nhận được Agora. Vào cuộc gọi rồi chọn giọng.");
+    self.status.text = message;
     self.status.hidden = self.status.text.length == 0 || (self.adPanel && !self.adPanel.hidden);
-    [self.recordButton setTitle:self.recordingEngine ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
-    self.playButton.enabled = self.recordingReady && self.recordingEngine == nil;
+    [self.recordButton setTitle:self.recording ? @"Dừng thu" : @"Thu thử" forState:UIControlStateNormal];
+    self.playButton.enabled = self.voiceCheck != nil && !self.recording;
     for (UIButton *choice in self.choices) {
-        BOOL active = (NSUInteger)choice.tag == selected;
+        BOOL active = (NSUInteger)choice.tag == self.selectedVoice;
         UIButtonConfiguration *config = choice.configuration;
         config.image = [UIImage systemImageNamed:active ? @"largecircle.fill.circle" : @"circle"];
         config.baseBackgroundColor = active ? [Accent() colorWithAlphaComponent:0.17] : [UIColor colorWithWhite:1 alpha:0.08];
@@ -540,33 +421,31 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)choose:(UIButton *)choice {
-    id engine = CurrentEngine();
-    if (!engine) {
-        [self refresh:nil];
-        return;
-    }
     NSUInteger index = (NSUInteger)choice.tag;
-    if (index >= sizeof effects / sizeof effects[0]) return;
-    NSString *error = SetEffect(engine, effects[index]);
-    if (!error) selected = index;
-    [self refresh:error];
+    if (index > 2) return;
+    self.selectedVoice = index;
+    LMSelectVoice(index);
+    [self refresh:LMActiveVoiceRoute() ? nil : @"Đã chọn giọng. Chưa có mẫu mic từ cuộc gọi."];
 }
 
 - (void)close {
+    self.checkPanel.hidden = YES;
     [self stopRecording];
     [self.player stop];
     self.player = nil;
-    if (self.recordPath) [NSFileManager.defaultManager removeItemAtPath:self.recordPath error:nil];
-    self.recordPath = nil;
-    self.recordingReady = NO;
+    self.voiceCheck = nil;
     [self.overlay removeFromSuperview];
     self.choices = nil;
+}
+
+- (void)background:(NSNotification *)notification {
+    [self close];
 }
 @end
 
 __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
-        InstallAgoraHook();
+        LMInstallVoiceHooks();
         InstallAppOpenFilter();
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
@@ -574,6 +453,8 @@ __attribute__((constructor)) static void StartVoiceMenu(void) {
             [menu applyBannerSetting];
             [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(attach:)
                 name:UIWindowDidBecomeKeyNotification object:nil];
+            [NSNotificationCenter.defaultCenter addObserver:menu selector:@selector(background:)
+                name:UIApplicationDidEnterBackgroundNotification object:nil];
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if (![scene isKindOfClass:UIWindowScene.class]) continue;
                 for (UIWindow *window in ((UIWindowScene *)scene).windows)

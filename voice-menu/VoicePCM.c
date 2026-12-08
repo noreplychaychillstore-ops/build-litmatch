@@ -1,0 +1,51 @@
+#include "VoicePCM.h"
+#include <math.h>
+#include <string.h>
+
+static float sample_at(const float *ring, unsigned head, float delay) {
+    unsigned offset = (unsigned)delay;
+    float fraction = delay - offset;
+    unsigned first = (head - offset) & (LMVoiceRingSize - 1);
+    unsigned second = (first - 1) & (LMVoiceRingSize - 1);
+    return ring[first] + fraction * (ring[second] - ring[first]);
+}
+
+void LMProcessVoice(LMVoiceDSP *s, int16_t *pcm, size_t frames,
+                    int rate, int channels, int mode) {
+    if (!s || !pcm || rate < 8000 || rate > 48000 || channels < 1 || channels > 2 ||
+        mode < 0 || mode > 2) return;
+    if (s->mode != mode || s->rate != rate || s->channels != channels) {
+        memset(s, 0, sizeof *s);
+        s->rate = rate;
+        s->channels = channels;
+        s->mode = mode;
+    }
+    if (mode == 0) return;
+
+    const float ratio = mode == 2 ? 1.32f : 0.87f;
+    const float span = rate * 0.050f;
+    const float step = (1.0f - ratio) / span;
+    const float smoothing = 1.0f - expf(-6.2831853f * 480.0f / rate);
+    const float bassGain = mode == 2 ? 0.70f : 1.24f;
+    const float trebleGain = mode == 2 ? 1.10f : 0.92f;
+
+    for (size_t frame = 0; frame < frames; ++frame) {
+        const float a = s->phase;
+        const float b = a < 0.5f ? a + 0.5f : a - 0.5f;
+        const float w = 0.5f - 0.5f * cosf(6.2831853f * a);
+        for (int channel = 0; channel < channels; ++channel) {
+            size_t index = frame * (size_t)channels + (size_t)channel;
+            float *ring = s->ring[channel];
+            ring[s->write] = pcm[index];
+            float x = w * sample_at(ring, s->write, a * span)
+                    + (1.0f - w) * sample_at(ring, s->write, b * span);
+            s->bass[channel] += smoothing * (x - s->bass[channel]);
+            float y = bassGain * s->bass[channel] + trebleGain * (x - s->bass[channel]);
+            pcm[index] = (int16_t)fminf(32767.0f, fmaxf(-32768.0f, y));
+        }
+        s->write = (s->write + 1) & (LMVoiceRingSize - 1);
+        s->phase += step;
+        if (s->phase >= 1.0f) s->phase -= 1.0f;
+        if (s->phase < 0.0f) s->phase += 1.0f;
+    }
+}

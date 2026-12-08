@@ -1,0 +1,360 @@
+#import "VoiceRoutes.h"
+#include "VoicePCM.h"
+#import <objc/runtime.h>
+#import <os/lock.h>
+#include <stdatomic.h>
+#include <string.h>
+
+// Objective-C encodings verified in the Litmatch 7.79.2 frameworks.
+@protocol LMAgoraEngine
+- (BOOL)setAudioDataFrame:(id)observer;
+- (id)agoraAudioFrameDelegate;
+@end
+
+@protocol LMAgoraFrame
+- (void *)buffer;
+- (NSInteger)samplesPerChannel;
+- (NSInteger)channels;
+- (NSInteger)bytesPerSample;
+- (NSInteger)samplesPerSec;
+@end
+
+@protocol LMAgoraParams
+- (void)setSampleRate:(NSInteger)value;
+- (void)setChannel:(NSInteger)value;
+- (void)setMode:(NSInteger)value;
+- (void)setSamplesPerCall:(NSInteger)value;
+@end
+
+@protocol LMTRTCFrame
+- (NSData *)data;
+- (NSInteger)sampleRate;
+- (int)channels;
+@end
+
+@protocol LMTRTCCloud
+- (void)setAudioFrameDelegate:(id)observer;
+- (void)setVoiceChangerType:(NSInteger)value;
+@end
+
+@protocol LMTRTCFrameDelegate
+- (void)onLocalProcessedAudioFrame:(id)frame;
+@end
+
+typedef NS_ENUM(int, LMRoute) { LMNoRoute, LMAgoraRoute, LMTRTCRoute };
+static _Atomic(int) voiceMode;
+static _Atomic(uint64_t) lastFrame[3];
+static __weak id<LMTRTCCloud> activeTRTC;
+static BOOL activeTRTCMic; // Main queue only.
+static const char agoraObserverKey, trtcObserverKey, trtcDelegateKey;
+static os_unfair_lock dspLock = OS_UNFAIR_LOCK_INIT;
+static LMVoiceDSP agoraDSP;
+static os_unfair_lock captureLock = OS_UNFAIR_LOCK_INIT;
+static int16_t capturePCM[48000 * 10];
+static BOOL checking;
+static size_t captured;
+static int captureRate;
+static LMRoute captureRoute;
+
+static uint64_t NowMs(void) {
+    return (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000);
+}
+
+static LMRoute CurrentRoute(void) {
+    uint64_t agora = atomic_load(&lastFrame[LMAgoraRoute]);
+    uint64_t trtc = atomic_load(&lastFrame[LMTRTCRoute]);
+    uint64_t latest = MAX(agora, trtc);
+    if (!latest || NowMs() - latest > 1800) return LMNoRoute;
+    return agora > trtc ? LMAgoraRoute : LMTRTCRoute;
+}
+
+NSString *LMActiveVoiceRoute(void) {
+    switch (CurrentRoute()) {
+        case LMAgoraRoute: return @"Agora";
+        case LMTRTCRoute: return @"Tencent TRTC";
+        default: return nil;
+    }
+}
+
+static void ReceivePCM(LMRoute source, const int16_t *pcm, size_t frames, int rate, int channels) {
+    atomic_store(&lastFrame[source], NowMs());
+    if (!os_unfair_lock_trylock(&captureLock)) return;
+    if (checking && (!captureRoute || captureRoute == source)) {
+        if (captureRate == 0) captureRate = rate;
+        if (captureRate == rate) {
+            captureRoute = source;
+            size_t available = (size_t)rate * 10 - captured;
+            size_t count = MIN(frames, available);
+            if (channels == 1) {
+                memcpy(capturePCM + captured, pcm, count * sizeof *pcm);
+            } else {
+                for (size_t i = 0; i < count; i++)
+                    capturePCM[captured + i] = (int16_t)(((int)pcm[i * 2] + pcm[i * 2 + 1]) / 2);
+            }
+            captured += count;
+        }
+    }
+    os_unfair_lock_unlock(&captureLock);
+}
+
+void LMBeginVoiceCheck(void) {
+    os_unfair_lock_lock(&captureLock);
+    captured = 0;
+    captureRate = 0;
+    captureRoute = CurrentRoute();
+    checking = YES;
+    os_unfair_lock_unlock(&captureLock);
+}
+
+static void WriteLE(uint8_t *out, uint32_t data, size_t len) {
+    for (size_t b = 0; b < len; b++) out[b] = (uint8_t)(data >> (b * 8));
+}
+
+NSData *LMEndVoiceCheck(void) {
+    os_unfair_lock_lock(&captureLock);
+    checking = NO;
+    if (!captured) {
+        os_unfair_lock_unlock(&captureLock);
+        return nil;
+    }
+    uint8_t header[44] = {0};
+    uint32_t bytes = (uint32_t)(captured * sizeof(int16_t));
+    memcpy(header, "RIFF", 4);
+    WriteLE(header + 4, bytes + 36, 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    WriteLE(header + 16, 16, 4);
+    WriteLE(header + 20, 1, 2);
+    WriteLE(header + 22, 1, 2);
+    WriteLE(header + 24, (uint32_t)captureRate, 4);
+    WriteLE(header + 28, (uint32_t)captureRate * 2, 4);
+    WriteLE(header + 32, 2, 2);
+    WriteLE(header + 34, 16, 2);
+    memcpy(header + 36, "data", 4);
+    WriteLE(header + 40, bytes, 4);
+    NSMutableData *wav = [NSMutableData dataWithCapacity:sizeof header + bytes];
+    [wav appendBytes:header length:sizeof header];
+    [wav appendBytes:capturePCM length:bytes];
+    captured = 0;
+    os_unfair_lock_unlock(&captureLock);
+    return wav;
+}
+
+@interface LMAgoraObserver : NSObject
+@property(nonatomic, strong) id params;
+@end
+
+@implementation LMAgoraObserver
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    id<LMAgoraParams> params = [NSClassFromString(@"AgoraAudioParam") new];
+    if (![params respondsToSelector:@selector(setSampleRate:)] ||
+        ![params respondsToSelector:@selector(setChannel:)] ||
+        ![params respondsToSelector:@selector(setMode:)] ||
+        ![params respondsToSelector:@selector(setSamplesPerCall:)]) return nil;
+    [params setSampleRate:48000];
+    [params setChannel:1];
+    [params setMode:2]; // AgoraAudioRawFrameOperationModeReadWrite.
+    [params setSamplesPerCall:480];
+    self.params = params;
+    return self;
+}
+- (NSUInteger)getObservedAudioFramePosition { return 1u << 1; } // Local recording only.
+- (id)getRecordAudioParams { return self.params; }
+- (BOOL)onRecordAudioFrame:(id<LMAgoraFrame>)frame {
+    NSInteger rate = [frame samplesPerSec];
+    NSInteger channels = [frame channels];
+    NSInteger frames = [frame samplesPerChannel];
+    int16_t *pcm = [frame buffer];
+    if (!pcm || [frame bytesPerSample] != 2 || frames <= 0 || frames > 4800 ||
+        channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return YES;
+    if (os_unfair_lock_trylock(&dspLock)) {
+        LMProcessVoice(&agoraDSP, pcm, (size_t)frames, (int)rate, (int)channels, atomic_load(&voiceMode));
+        os_unfair_lock_unlock(&dspLock);
+    }
+    ReceivePCM(LMAgoraRoute, pcm, (size_t)frames, (int)rate, (int)channels);
+    return YES;
+}
+@end
+
+@interface LMTRTCObserver : NSObject
+@property(nonatomic, weak) id<LMTRTCFrameDelegate> upstream;
+@end
+
+@implementation LMTRTCObserver
+- (BOOL)respondsToSelector:(SEL)selector {
+    return [super respondsToSelector:selector] || [self.upstream respondsToSelector:selector];
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    id upstream = self.upstream;
+    return [upstream respondsToSelector:selector] ? upstream : [super forwardingTargetForSelector:selector];
+}
+- (void)onLocalProcessedAudioFrame:(id<LMTRTCFrame>)frame {
+    id<LMTRTCFrameDelegate> upstream = self.upstream;
+    if ([upstream respondsToSelector:_cmd]) [upstream onLocalProcessedAudioFrame:frame];
+    NSData *data = [frame data];
+    NSInteger rate = [frame sampleRate];
+    int channels = [frame channels];
+    if (!data.length || channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return;
+    size_t stride = sizeof(int16_t) * (size_t)channels;
+    if (data.length % stride || data.length / stride > 4800) return;
+    ReceivePCM(LMTRTCRoute, data.bytes, data.length / stride, (int)rate, channels);
+}
+@end
+
+static void AttachAgora(id<LMAgoraEngine> engine) {
+    if (![engine respondsToSelector:@selector(agoraAudioFrameDelegate)] ||
+        ![engine respondsToSelector:@selector(setAudioDataFrame:)]) return;
+    // Don't displace an observer installed by the host.
+    if ([engine agoraAudioFrameDelegate]) return;
+    LMAgoraObserver *observer = [LMAgoraObserver new];
+    if (observer && [engine setAudioDataFrame:observer]) {
+        objc_setAssociatedObject(engine, &agoraObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void ResetAgora(void) {
+    os_unfair_lock_lock(&dspLock);
+    memset(&agoraDSP, 0, sizeof agoraDSP);
+    os_unfair_lock_unlock(&dspLock);
+    atomic_store(&lastFrame[LMAgoraRoute], 0);
+}
+
+static void ApplyTRTC(void) {
+    id<LMTRTCCloud> cloud = activeTRTC;
+    if (activeTRTCMic && [cloud respondsToSelector:@selector(setVoiceChangerType:)]) {
+        static const NSInteger modes[] = {0, 3, 2}; // TXVoiceChangeType: off, uncle, girl.
+        [cloud setVoiceChangerType:modes[atomic_load(&voiceMode)]];
+    }
+}
+
+void LMSelectVoice(NSUInteger voice) {
+    if (voice > 2) return;
+    atomic_store(&voiceMode, (int)voice);
+    ApplyTRTC();
+}
+
+static Method FindMethod(Class cls, SEL sel, const char *types) {
+    Method method = class_getInstanceMethod(cls, sel);
+    return method && strcmp(method_getTypeEncoding(method), types) == 0 ? method : NULL;
+}
+
+static void InstallAgora(void) {
+    static BOOL installed;
+    if (installed) return;
+    Class cls = NSClassFromString(@"AgoraRtcEngineKit");
+    SEL join = NSSelectorFromString(@"joinChannelByToken:channelId:info:uid:options:joinSuccess:");
+    Method method = FindMethod(cls, join, "i64@0:8@16@24@32Q40@48@?56");
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
+        id info, NSUInteger uid, id options, id complete) {
+        ResetAgora();
+        AttachAgora(engine);
+        return ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
+            engine, join, token, channel, info, uid, options, complete);
+    }));
+
+    SEL legacy = NSSelectorFromString(@"joinChannelByToken:channelId:info:uid:joinSuccess:");
+    method = FindMethod(cls, legacy, "i56@0:8@16@24@32Q40@?48");
+    if (method) {
+        IMP prior = method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
+            id info, NSUInteger uid, id complete) {
+            ResetAgora();
+            AttachAgora(engine);
+            return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
+                engine, legacy, token, channel, info, uid, complete);
+        }));
+    }
+    SEL leave = NSSelectorFromString(@"leaveChannel:");
+    method = FindMethod(cls, leave, "i24@0:8@?16");
+    if (method) {
+        IMP prior = method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id complete) {
+            int result = ((int (*)(id, SEL, id))prior)(engine, leave, complete);
+            if (result == 0) ResetAgora();
+            return result;
+        }));
+    }
+    installed = YES;
+}
+
+static void TRTCStarted(id cloud) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        activeTRTC = cloud;
+        activeTRTCMic = YES;
+        ApplyTRTC();
+    });
+}
+
+static void InstallTRTC(void) {
+    static BOOL installed;
+    if (installed) return;
+    Class cls = NSClassFromString(@"TRTCCloud");
+    SEL setDelegate = @selector(setAudioFrameDelegate:);
+    SEL start = NSSelectorFromString(@"startLocalAudio:");
+    Method setter = FindMethod(cls, setDelegate, "v24@0:8@16");
+    Method starter = FindMethod(cls, start, "v24@0:8q16");
+    if (!setter || !starter) return;
+
+    IMP setOriginal = method_getImplementation(setter);
+    method_setImplementation(setter, imp_implementationWithBlock(^(id cloud, id delegate) {
+        LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+        if (observer) {
+            observer.upstream = delegate;
+        } else {
+            objc_setAssociatedObject(cloud, &trtcDelegateKey,
+                [NSPointerArray weakObjectsPointerArray], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSPointerArray *saved = objc_getAssociatedObject(cloud, &trtcDelegateKey);
+            [saved addPointer:(__bridge void *)delegate];
+        }
+        ((void (*)(id, SEL, id))setOriginal)(cloud, setDelegate, observer ?: delegate);
+    }));
+
+    void (^attach)(id) = ^(id cloud) {
+        if (objc_getAssociatedObject(cloud, &trtcObserverKey)) return;
+        LMTRTCObserver *observer = [LMTRTCObserver new];
+        NSPointerArray *saved = objc_getAssociatedObject(cloud, &trtcDelegateKey);
+        if (saved.count) observer.upstream = (__bridge id)[saved pointerAtIndex:0];
+        objc_setAssociatedObject(cloud, &trtcObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ((void (*)(id, SEL, id))setOriginal)(cloud, setDelegate, observer);
+    };
+    IMP startOriginal = method_getImplementation(starter);
+    method_setImplementation(starter, imp_implementationWithBlock(^(id cloud, NSInteger quality) {
+        attach(cloud);
+        ((void (*)(id, SEL, NSInteger))startOriginal)(cloud, start, quality);
+        TRTCStarted(cloud);
+    }));
+
+    SEL legacy = NSSelectorFromString(@"startLocalAudio");
+    Method legacyStart = FindMethod(cls, legacy, "v16@0:8");
+    if (legacyStart) {
+        IMP prior = method_getImplementation(legacyStart);
+        method_setImplementation(legacyStart, imp_implementationWithBlock(^(id cloud) {
+            attach(cloud);
+            ((void (*)(id, SEL))prior)(cloud, legacy);
+            TRTCStarted(cloud);
+        }));
+    }
+    for (NSString *name in @[@"stopLocalAudio", @"exitRoom"]) {
+        SEL finish = NSSelectorFromString(name);
+        Method method = FindMethod(cls, finish, "v16@0:8");
+        if (!method) continue;
+        IMP prior = method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id cloud) {
+            ((void (*)(id, SEL))prior)(cloud, finish);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (activeTRTC == cloud) {
+                    activeTRTCMic = NO;
+                    atomic_store(&lastFrame[LMTRTCRoute], 0);
+                }
+            });
+        }));
+    }
+    installed = YES;
+}
+
+void LMInstallVoiceHooks(void) {
+    InstallAgora();
+    InstallTRTC();
+}
