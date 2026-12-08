@@ -23,7 +23,8 @@
 @property(nonatomic, weak) UIStackView *presetRows;
 @property(nonatomic, copy) NSArray<UIButton *> *choices;
 - (void)attach:(NSNotification *)notification;
-- (void)show:(UIButton *)sender;
+- (void)toggleMenu:(UITapGestureRecognizer *)gesture;
+- (void)showInWindow:(UIWindow *)window;
 - (void)attachWindow:(UIWindow *)window;
 - (void)background:(NSNotification *)notification;
 @end
@@ -75,6 +76,7 @@ static UIColor *Accent(void) {
 @end
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
+static const char menuGestureKey;
 static BOOL launchGateInstalled, returnGateInstalled;
 
 static BOOL InstallSplashGate(NSString *className) {
@@ -262,35 +264,27 @@ static BOOL IsBanner(UIView *view) {
 
 - (void)attachWindow:(UIWindow *)window {
     LMInstallVoiceHooks();
-    if (window.windowLevel != UIWindowLevelNormal) return;
-    UIView *existing = [window viewWithTag:0x564F4943];
-    if (existing) {
-        if (self.overlay.superview != window) [window bringSubviewToFront:existing];
-        return;
-    }
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.tag = 0x564F4943;
-    [button setTitle:@"Giọng" forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.backgroundColor = [UIColor colorWithRed:0.32 green:0.22 blue:0.64 alpha:1];
-    button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-    button.layer.cornerRadius = 20;
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button addTarget:self action:@selector(show:) forControlEvents:UIControlEventTouchUpInside];
-    [window addSubview:button];
-    UILayoutGuide *safe = window.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [button.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
-        [button.topAnchor constraintEqualToAnchor:safe.topAnchor constant:52],
-        [button.widthAnchor constraintEqualToConstant:64],
-        [button.heightAnchor constraintEqualToConstant:44]
-    ]];
+    if (window.windowLevel != UIWindowLevelNormal || objc_getAssociatedObject(window, &menuGestureKey)) return;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMenu:)];
+    tap.numberOfTouchesRequired = 3;
+    tap.numberOfTapsRequired = 1;
+    [window addGestureRecognizer:tap];
+    objc_setAssociatedObject(window, &menuGestureKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-- (void)show:(UIButton *)sender {
-    UIWindow *window = sender.window;
+- (void)toggleMenu:(UITapGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateRecognized) return;
+    UIWindow *window = gesture.view.window;
     if (!window) return;
-    [self.overlay removeFromSuperview];
+    if (self.overlay.superview == window) {
+        [self close];
+        return;
+    }
+    if (self.overlay) [self close];
+    [self showInWindow:window];
+}
+
+- (void)showInWindow:(UIWindow *)window {
     UIView *overlay = [[UIView alloc] initWithFrame:window.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     overlay.accessibilityViewIsModal = YES;
