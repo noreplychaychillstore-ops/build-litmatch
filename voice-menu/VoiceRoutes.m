@@ -55,6 +55,7 @@ static _Atomic(int) voiceMode;
 static _Atomic(uint64_t) lastFrame[3];
 static __weak id<LMTRTCCloud> activeTRTC;
 static BOOL activeTRTCMic; // Main queue only.
+static NSUInteger trtcSession; // Main queue only.
 static const char agoraObserverKey, trtcObserverKey, trtcDelegateKey;
 static os_unfair_lock dspLock = OS_UNFAIR_LOCK_INIT;
 static LMVoiceDSP agoraDSP;
@@ -197,6 +198,7 @@ NSData *LMEndVoiceCheck(void) {
 @interface LMTRTCObserver : NSObject
 @property(nonatomic, weak) id<LMTRTCFrameDelegate> upstream;
 @property(atomic) BOOL processFrames;
+@property(nonatomic) BOOL supportsProcessing;
 @end
 
 @implementation LMTRTCObserver
@@ -276,26 +278,39 @@ static void InstallAgora(void) {
     Class cls = NSClassFromString(@"AgoraRtcEngineKit");
     SEL join = NSSelectorFromString(@"joinChannelByToken:channelId:info:uid:options:joinSuccess:");
     Method method = FindMethod(cls, join, "i64@0:8@16@24@32Q40@48@?56");
-    if (!method) return;
-    IMP original = method_getImplementation(method);
-    method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
-        id info, NSUInteger uid, id options, id complete) {
-        ResetAgora();
-        AttachAgora(engine);
-        return ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
-            engine, join, token, channel, info, uid, options, complete);
-    }));
-
     SEL legacy = NSSelectorFromString(@"joinChannelByToken:channelId:info:uid:joinSuccess:");
-    method = FindMethod(cls, legacy, "i56@0:8@16@24@32Q40@?48");
+    Method legacyMethod = FindMethod(cls, legacy, "i56@0:8@16@24@32Q40@?48");
+    SEL optionsOnly = NSSelectorFromString(@"joinChannelByToken:channelId:info:uid:options:");
+    Method optionsMethod = FindMethod(cls, optionsOnly, "i56@0:8@16@24@32Q40@48");
+    if (!method && !legacyMethod && !optionsMethod) return;
     if (method) {
-        IMP prior = method_getImplementation(method);
+        IMP original = method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^int(id engine, id token, id channel,
+            id info, NSUInteger uid, id options, id complete) {
+            ResetAgora();
+            AttachAgora(engine);
+            return ((int (*)(id, SEL, id, id, id, NSUInteger, id, id))original)(
+                engine, join, token, channel, info, uid, options, complete);
+        }));
+    }
+    if (legacyMethod) {
+        IMP prior = method_getImplementation(legacyMethod);
+        method_setImplementation(legacyMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
             id info, NSUInteger uid, id complete) {
             ResetAgora();
             AttachAgora(engine);
             return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
                 engine, legacy, token, channel, info, uid, complete);
+        }));
+    }
+    if (optionsMethod) {
+        IMP prior = method_getImplementation(optionsMethod);
+        method_setImplementation(optionsMethod, imp_implementationWithBlock(^int(id engine, id token, id channel,
+            id info, NSUInteger uid, id options) {
+            ResetAgora();
+            AttachAgora(engine);
+            return ((int (*)(id, SEL, id, id, id, NSUInteger, id))prior)(
+                engine, optionsOnly, token, channel, info, uid, options);
         }));
     }
     SEL leave = NSSelectorFromString(@"leaveChannel:");
@@ -313,14 +328,18 @@ static void InstallAgora(void) {
 
 static void TRTCStarted(id cloud) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Some SDK versions route the legacy start through startLocalAudio:.
+        if (activeTRTC == cloud && activeTRTCMic) return;
         activeTRTC = cloud;
         activeTRTCMic = YES;
-        ApplyTRTC();
         LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+        observer.processFrames = observer.supportsProcessing;
+        ApplyTRTC();
+        NSUInteger session = ++trtcSession;
         if (!observer.processFrames) return;
         uint64_t started = NowMs();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (activeTRTC == cloud && activeTRTCMic &&
+            if (session == trtcSession && activeTRTC == cloud && activeTRTCMic &&
                 atomic_load(&lastFrame[LMTRTCRoute]) < started) {
                 observer.processFrames = NO;
                 ApplyTRTC();
@@ -369,7 +388,7 @@ static void InstallTRTC(void) {
             [format setChannels:1];
             [format setSamplesPerCall:960];
             [format setMode:0]; // TRTCAudioFrameOperationModeReadWrite.
-            observer.processFrames = [(id<LMTRTCCloud>)cloud setLocalProcessedAudioFrameDelegateFormat:format] == 0;
+            observer.supportsProcessing = [(id<LMTRTCCloud>)cloud setLocalProcessedAudioFrameDelegateFormat:format] == 0;
         }
         objc_setAssociatedObject(cloud, &trtcObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         ((void (*)(id, SEL, id))setOriginal)(cloud, setDelegate, observer);
@@ -401,6 +420,12 @@ static void InstallTRTC(void) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (activeTRTC == cloud) {
                     activeTRTCMic = NO;
+                    trtcSession++;
+                    LMTRTCObserver *observer = objc_getAssociatedObject(cloud, &trtcObserverKey);
+                    observer.processFrames = NO;
+                    os_unfair_lock_lock(&trtcDSPLock);
+                    memset(&trtcDSP, 0, sizeof trtcDSP);
+                    os_unfair_lock_unlock(&trtcDSPLock);
                     atomic_store(&lastFrame[LMTRTCRoute], 0);
                 }
             });
