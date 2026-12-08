@@ -100,6 +100,39 @@ static id CurrentEngine(void) {
 
 static NSString *const BannerSetting = @"LMVoiceMenu.HideBanners";
 
+typedef void (^LMAdLoadCompletion)(id, NSError *);
+
+static void InstallAppOpenFilter(void) {
+    static BOOL installedFilter;
+    if (installedFilter) return;
+    Class adClass = NSClassFromString(@"GADAppOpenAd");
+    SEL selector = NSSelectorFromString(@"loadWithAdUnitID:request:completionHandler:");
+    Method method = class_getClassMethod(adClass, selector);
+    if (!method) return;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (signature.numberOfArguments != 5 || signature.methodReturnType[0] != 'v' ||
+        [signature getArgumentTypeAtIndex:2][0] != '@' ||
+        [signature getArgumentTypeAtIndex:3][0] != '@' ||
+        strcmp([signature getArgumentTypeAtIndex:4], "@?") != 0) return;
+
+    IMP original = method_getImplementation(method);
+    IMP wrapper = imp_implementationWithBlock(^(id receiver, NSString *unit, id request,
+                                                LMAdLoadCompletion completion) {
+        if (![NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
+            ((void (*)(id, SEL, NSString *, id, LMAdLoadCompletion))original)(
+                receiver, selector, unit, request, completion);
+            return;
+        }
+        if (completion) {
+            NSError *skipped = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
+                userInfo:@{NSLocalizedDescriptionKey: @"Đã bỏ qua quảng cáo mở app."}];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, skipped); });
+        }
+    });
+    class_replaceMethod(object_getClass(adClass), selector, wrapper, method_getTypeEncoding(method));
+    installedFilter = YES;
+}
+
 static BOOL IsBanner(UIView *view) {
     static NSSet<NSString *> *names;
     static dispatch_once_t once;
@@ -138,6 +171,7 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)applyBannerSetting {
+    InstallAppOpenFilter();
     if ([NSUserDefaults.standardUserDefaults boolForKey:BannerSetting]) {
         if (!self.hiddenBanners) self.hiddenBanners = [NSHashTable weakObjectsHashTable];
         if (!self.bannerTimer) {
@@ -290,7 +324,7 @@ static BOOL IsBanner(UIView *view) {
     self.checkPanel = check;
     [card addArrangedSubview:check];
     UILabel *bannerLabel = [UILabel new];
-    bannerLabel.text = @"Ẩn banner";
+    bannerLabel.text = @"Chặn quảng cáo";
     bannerLabel.textColor = UIColor.whiteColor;
     UISwitch *bannerSwitch = [UISwitch new];
     bannerSwitch.onTintColor = Accent();
@@ -301,7 +335,7 @@ static BOOL IsBanner(UIView *view) {
     bannerRow.alignment = UIStackViewAlignmentCenter;
     bannerRow.spacing = 12;
     UILabel *bannerHint = [UILabel new];
-    bannerHint.text = @"Ẩn các banner nhận diện được. Quảng cáo toàn màn hình vẫn có thể xuất hiện.";
+    bannerHint.text = @"Ẩn banner nhận diện được và bỏ qua quảng cáo mở app của Google.";
     bannerHint.textColor = Accent();
     bannerHint.font = [UIFont systemFontOfSize:13];
     bannerHint.numberOfLines = 0;
@@ -527,6 +561,7 @@ static BOOL IsBanner(UIView *view) {
 __attribute__((constructor)) static void StartVoiceMenu(void) {
     @autoreleasepool {
         InstallAgoraHook();
+        InstallAppOpenFilter();
         static VoiceMenu *menu;
         menu = [VoiceMenu new];
         dispatch_async(dispatch_get_main_queue(), ^{
