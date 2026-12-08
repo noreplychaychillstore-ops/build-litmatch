@@ -172,7 +172,7 @@ bool LMProcessFemaleVoice(LMFemaleVoice *voice, int16_t *pcm, size_t frames, int
                 dry[channel] = pcm[offset + channel] / 32768.0f;
                 voice->input[channel][index] = dry[channel];
                 const float shifted = voice->output[channel][index];
-                const float sample = std::isfinite(shifted) ? voice->clarity[channel].mix(original, shifted) : original;
+                const float sample = voice->clarity[channel].mix(original, std::isfinite(shifted) ? shifted : original);
                 pcm[offset + channel] = int16_t(Clamp(sample * 32768.0f, -32768, 32767));
             }
             if (++voice->dryPosition == voice->dryDelay.size()) voice->dryPosition = 0;

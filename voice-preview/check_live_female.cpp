@@ -41,12 +41,47 @@ void CheckPitch(int rate, float frequency) {
     std::printf("Sample rate %d: %.0f Hz input, %d Hz output, continuous across block boundaries.\n", rate, frequency, positiveCrossings);
 }
 
+void CheckVoicedLeakage() {
+    constexpr int rate = 48000;
+    constexpr double twoPi = 6.283185307179586;
+    constexpr double sourcePitch = 120;
+    constexpr double sourceHarmonic = 8 * sourcePitch;
+    std::vector<int16_t> voice(rate * 3);
+    for (size_t i = 0; i < voice.size(); ++i) {
+        const double phase = twoPi * sourcePitch * i / rate;
+        voice[i] = int16_t(4300 * std::sin(phase) + 2000 * std::sin(2 * phase) +
+                           1300 * std::sin(5 * phase) + 2400 * std::sin(8 * phase));
+    }
+    Stream stream(LMCreateFemaleVoice(), LMDestroyFemaleVoice);
+    assert(LMProcessFemaleVoice(stream.get(), voice.data(), voice.size(), rate, 1));
+
+    double inPhase = 0, quadrature = 0, power = 0, weight = 0;
+    const size_t count = voice.size() - rate;
+    for (size_t i = 0; i < count; ++i) {
+        const double window = 0.5 - 0.5 * std::cos(twoPi * i / (count - 1));
+        const double phase = twoPi * sourceHarmonic * i / rate;
+        const double sample = voice[i + rate];
+        inPhase += window * sample * std::cos(phase);
+        quadrature += window * sample * std::sin(phase);
+        power += window * sample * sample;
+        weight += window;
+    }
+    const double dryAmplitude = 2 * std::hypot(inPhase, quadrature) / weight;
+    const double rms = std::sqrt(power / weight);
+    assert(rms > 500 && dryAmplitude < 0.05 * rms);
+    std::printf("Voiced input: residual 960 Hz source harmonic is %.2f dB below output RMS.\n",
+                20 * std::log10(dryAmplitude / rms));
+}
+
 void CheckConsonant() {
     constexpr int rate = 48000;
     constexpr int delay = rate * 36 / 1000 + rate / 100;
     constexpr int start = rate / 5;
     constexpr int length = rate / 25;
     std::vector<int16_t> original(rate / 2);
+    for (int i = 0; i < start; ++i) {
+        original[i] = int16_t(3600 * std::sin(6.283185307 * 120 * i / rate));
+    }
     uint32_t noise = 713;
     for (int i = start; i < start + length; ++i) {
         noise = noise * 1664525u + 1013904223u;
@@ -75,6 +110,7 @@ int main() {
     CheckPitch(16000, 135);
     CheckPitch(44100, 185);
     CheckPitch(48000, 120);
+    CheckVoicedLeakage();
     CheckConsonant();
     Stream stereo(LMCreateFemaleVoice(), LMDestroyFemaleVoice);
     std::vector<int16_t> silence(48000, 0);
