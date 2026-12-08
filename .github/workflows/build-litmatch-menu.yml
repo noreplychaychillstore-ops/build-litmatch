@@ -2,13 +2,21 @@ name: Build Litmatch Menu with OpenVoice
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS build runner
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: read
 
 jobs:
   benchmark:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -40,7 +48,7 @@ jobs:
         run: python -u voice-preview/export_openvoice_coreml.py "$RUNNER_TEMP/openvoice" weights PreviewModels --preview-models
       - name: Pack the Core ML models and reference profile
         run: python voice-preview/pack_openvoice_models.py PreviewModels voice-menu/OpenVoiceFemaleProfile.f32 "$RUNNER_TEMP/openvoice.pack"
-      - name: Verify embedded PCM conversion on Apple Silicon
+      - name: Verify embedded PCM conversion on macOS
         run: |
           xcrun --sdk macosx clang++ -std=c++17 -O2 -fobjc-arc -Ivoice-menu -Ivoice-menu/third_party \
             -framework Foundation -framework AVFoundation -framework CoreML \

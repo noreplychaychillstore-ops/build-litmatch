@@ -512,7 +512,9 @@ static BOOL IsBanner(UIView *view) {
     pairingField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     pairingField.autocorrectionType = UITextAutocorrectionTypeNo;
     pairingField.keyboardType = UIKeyboardTypeURL;
+    pairingField.returnKeyType = UIReturnKeyDone;
     pairingField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    [pairingField addTarget:self action:@selector(configureSeedVoice) forControlEvents:UIControlEventEditingDidEndOnExit];
     pairingField.hidden = YES;
     self.seedPairingField = pairingField;
 
