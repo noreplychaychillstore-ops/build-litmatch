@@ -854,6 +854,7 @@ static BOOL IsBanner(UIView *view) {
 - (NSString *)liveVoiceStatus {
     NSString *route = LMActiveVoiceRoute();
     if (self.selectedVoice != LMVoiceDistortion) {
+        if ([route isEqualToString:@"Agora"]) return nil;
         return route ? [NSString stringWithFormat:@"Đường mic trực tiếp · %@", route] : nil;
     }
     if (!route) return @"Phá đã bật · Đang chờ vào phòng hoặc kết nối cuộc gọi.";
