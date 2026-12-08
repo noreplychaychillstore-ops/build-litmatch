@@ -21,9 +21,17 @@ typedef struct {
     double start;
 } LMThreeFingerTap;
 
+typedef enum { LMTapPending, LMTapAccepted, LMTapRejected } LMTapResult;
+
+typedef struct {
+    LMThreeFingerTap tap;
+    bool waitingForSecond;
+    double firstRelease;
+} LMThreeFingerDoubleTap;
+
 /* Called once per UIKit touch event. A valid tap fires on the final release. */
-static inline bool LMUpdateThreeFingerTap(LMThreeFingerTap *tap, const LMTouchSample *touches,
-                                         size_t count, double time) {
+static inline LMTapResult LMUpdateThreeFingerTap(LMThreeFingerTap *tap, const LMTouchSample *touches,
+                                                size_t count, double time) {
     if (tap->count && time - tap->start > 0.52) tap->rejected = true;
     for (size_t i = 0; i < count; ++i) {
         LMTouchSample touch = touches[i];
@@ -52,8 +60,24 @@ static inline bool LMUpdateThreeFingerTap(LMThreeFingerTap *tap, const LMTouchSa
     size_t down = 0;
     for (size_t i = 0; i < tap->count; ++i) down += tap->active[i];
     if (down == 3) tap->threeDown = true;
-    if (down) return false;
-    bool recognized = tap->threeDown && !tap->rejected;
+    if (down || !tap->count) return LMTapPending;
+    LMTapResult result = tap->threeDown && !tap->rejected ? LMTapAccepted : LMTapRejected;
     *tap = (LMThreeFingerTap){0};
-    return recognized;
+    return result;
+}
+
+static inline bool LMUpdateThreeFingerDoubleTap(LMThreeFingerDoubleTap *sequence,
+                                              const LMTouchSample *touches, size_t count, double time) {
+    if (sequence->waitingForSecond && time - sequence->firstRelease > 0.55)
+        sequence->waitingForSecond = false;
+    LMTapResult result = LMUpdateThreeFingerTap(&sequence->tap, touches, count, time);
+    if (result == LMTapRejected) sequence->waitingForSecond = false;
+    if (result != LMTapAccepted) return false;
+    if (sequence->waitingForSecond) {
+        sequence->waitingForSecond = false;
+        return true;
+    }
+    sequence->waitingForSecond = true;
+    sequence->firstRelease = time;
+    return false;
 }

@@ -214,7 +214,7 @@ static BOOL IsBanner(UIView *view) {
 }
 
 @implementation VoiceMenu {
-    LMThreeFingerTap _menuTap;
+    LMThreeFingerDoubleTap _menuTap;
     __weak UIWindow *_tapWindow;
 }
 - (void)hideBannersInView:(UIView *)view {
@@ -277,7 +277,7 @@ static BOOL IsBanner(UIView *view) {
     UIWindow *window = _tapWindow;
     if (!window.isKeyWindow) window = nil;
     if (!window) {
-        _menuTap = (LMThreeFingerTap){0};
+        _menuTap = (LMThreeFingerDoubleTap){0};
         for (UITouch *touch in event.allTouches) {
             UIWindow *candidate = touch.window;
             if (touch.type == UITouchTypeDirect && touch.phase == UITouchPhaseBegan &&
@@ -295,7 +295,7 @@ static BOOL IsBanner(UIView *view) {
     for (UITouch *touch in [event touchesForWindow:window]) {
         if (touch.type != UITouchTypeDirect) continue;
         if (count == sizeof points / sizeof points[0]) {
-            _menuTap.rejected = true;
+            _menuTap.tap.rejected = true;
             break;
         }
         CGPoint pos = [touch locationInView:window];
@@ -305,8 +305,8 @@ static BOOL IsBanner(UIView *view) {
         else if (touch.phase == UITouchPhaseCancelled) phase = LMTouchCancelled;
         points[count++] = (LMTouchSample){(uintptr_t)(__bridge void *)touch, pos.x, pos.y, phase};
     }
-    bool recognized = LMUpdateThreeFingerTap(&_menuTap, points, count, event.timestamp);
-    if (!_menuTap.count) _tapWindow = nil;
+    bool recognized = LMUpdateThreeFingerDoubleTap(&_menuTap, points, count, event.timestamp);
+    if (!_menuTap.tap.count && !_menuTap.waitingForSecond) _tapWindow = nil;
     return recognized ? window : nil;
 }
 
@@ -594,7 +594,7 @@ static BOOL IsBanner(UIView *view) {
 }
 
 - (void)background:(NSNotification *)notification {
-    _menuTap = (LMThreeFingerTap){0};
+    _menuTap = (LMThreeFingerDoubleTap){0};
     _tapWindow = nil;
     [self close];
 }
