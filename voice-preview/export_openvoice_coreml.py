@@ -56,6 +56,13 @@ def test_inputs(voice, frames):
     return window, voice.ref_enc(source.transpose(1, 2)).unsqueeze(-1), voice.ref_enc(target.transpose(1, 2)).unsqueeze(-1)
 
 
+def traceable_gate(input_a, input_b, _channels):
+    # The original TorchScript converts a tensor to an integer slice bound.
+    # Both gates always consume half the channels, so use a fixed split.
+    tanh_input, sigmoid_input = (input_a + input_b).chunk(2, dim=1)
+    return tanh_input.tanh() * sigmoid_input.sigmoid()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -71,7 +78,14 @@ def main():
     with torch.inference_mode():
         inputs = test_inputs(voice, args.frames)
         original = voice.voice_conversion(inputs[0], torch.tensor([args.frames]), inputs[1], inputs[2], tau=0)[0]
-        traced = torch.jit.trace(convert, inputs)
+        from openvoice import commons
+
+        original_gate = commons.fused_add_tanh_sigmoid_multiply
+        commons.fused_add_tanh_sigmoid_multiply = traceable_gate
+        try:
+            traced = torch.jit.trace(convert, inputs)
+        finally:
+            commons.fused_add_tanh_sigmoid_multiply = original_gate
         expected = traced(*inputs)
         torch.testing.assert_close(expected, original, atol=1e-5, rtol=1e-4)
     print(f"Verified OpenVoice trace for a {args.frames}-frame window", flush=True)
